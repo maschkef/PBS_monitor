@@ -706,7 +706,8 @@
                     ? `<button type="button" class="btn btn-secondary alert-action-btn" onclick='unacknowledgeAlarm(${jsonAttr(alertKey)})'>Unacknowledge</button>`
                     : `<button type="button" class="btn btn-secondary alert-action-btn" onclick='acknowledgeAlarm(${jsonAttr(alertKey)}, ${jsonAttr(alertTitle)})'>Acknowledge</button>`)
                 : '';
-            return `<div class="alert-item priority-${alert.priority}${ack ? ' is-acknowledged' : ''}">
+            const displayPriority = alert.effective_priority ?? alert.priority;
+            return `<div class="alert-item priority-${displayPriority}${ack ? ' is-acknowledged' : ''}">
                 <div class="alert-head">
                     <span class="alert-title">${escHtml(alert.title)}${badge ? ' ' + badge : ''}</span>
                     <span class="alert-head-right">

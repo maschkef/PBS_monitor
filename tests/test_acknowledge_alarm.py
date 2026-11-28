@@ -16,9 +16,10 @@ import pytest
 import webui.app as webapp
 from alerting import monitor as alert_monitor
 from alerting.normalization import normalize_acknowledged_alerts
-from alerting.notification import should_alert
+from alerting.notification import is_acknowledged, should_alert
 from alerting.schedule import Alert
 from tests.conftest import TEST_PASSWORD, do_login
+from webui import alerting_ui
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -382,3 +383,104 @@ class TestUnacknowledgeAPI:
             headers={"X-CSRF-Token": csrf},
         )
         assert rv.status_code == 400
+
+
+# ── Heartbeat suppression ────────────────────────────────────────────────────
+
+class TestHeartbeatRespectsAcks:
+    """Mirror the ``has_alerts`` predicate from ``run_check``'s heartbeat branch.
+
+    Acknowledged alerts must not keep the external monitor (e.g. Uptime Kuma)
+    red; cooldown alone must NOT suppress the fail signal because a cooled-down
+    alert still represents a real unresolved problem.
+    """
+
+    def _has_alerts_for_heartbeat(self, state, alerts):
+        # Same predicate as alerting/monitor.py around the heartbeat branch.
+        return any(not is_acknowledged(state, a.key) for a in alerts)
+
+    def test_heartbeat_success_when_only_acked_alerts(self):
+        state = {
+            "acknowledged_alerts": {
+                "k1": {"until_resolved": True, "expires_at": None},
+                "k2": {"expires_at": _future_iso(1), "until_resolved": False},
+            },
+        }
+        alerts = [Alert("ds", "t1", "m", key="k1"), Alert("ds", "t2", "m", key="k2")]
+        assert self._has_alerts_for_heartbeat(state, alerts) is False
+
+    def test_heartbeat_fail_when_mixed_acked_and_unacked(self):
+        state = {
+            "acknowledged_alerts": {
+                "acked": {"until_resolved": True, "expires_at": None},
+            },
+        }
+        alerts = [Alert("ds", "t1", "m", key="acked"), Alert("ds", "t2", "m", key="unacked")]
+        assert self._has_alerts_for_heartbeat(state, alerts) is True
+
+    def test_heartbeat_fail_url_when_cooldown_but_not_acked(self):
+        # Cooldown is recorded in last_alerts/alert_suppress_until but there is
+        # no acknowledgement — Uptime Kuma must still see the failure.
+        state = {
+            "acknowledged_alerts": {},
+            "last_alerts": {"cooling": _past_iso(0)},
+            "alert_suppress_until": {"cooling": _future_iso(2)},
+        }
+        alerts = [Alert("ds", "t", "m", key="cooling")]
+        assert self._has_alerts_for_heartbeat(state, alerts) is True
+
+
+# ── Visual alerting downgrades acked critical to warning ─────────────────────
+
+class TestVisualAlertingDowngradesAcks:
+    """``build_visual_alerting`` must map acked critical alerts to yellow."""
+
+    def _stub_check_datastore(self, alerts):
+        def _stub(ds, config, state, backup_inventory=None,
+                 group_rules=None, persist_group_rules=False):
+            return alerts, {}
+        return _stub
+
+    def _minimal_state(self, ack_map):
+        return {
+            "datastores": {"ds1": {}},
+            "acknowledged_alerts": ack_map,
+        }
+
+    def test_build_visual_alerting_downgrades_acked_to_warning(self, monkeypatch, tmp_path):
+        alert = Alert("ds1", "Critical Thing", "boom", priority=4, key="k")
+        monkeypatch.setattr(alerting_ui.alert_monitor, "check_datastore",
+                            self._stub_check_datastore([alert]))
+        result = alerting_ui.build_visual_alerting(
+            detail={"id": "ds1"},
+            alerting_config={},
+            alerting_state=self._minimal_state({"k": {"until_resolved": True, "expires_at": None}}),
+            group_rules={},
+            rules_source="test",
+            state_path=tmp_path / "state.json",
+            adapter=None,
+            fetch_inventory=False,
+        )
+        assert result["alerts"][0]["priority"] == 4
+        assert result["alerts"][0]["effective_priority"] == 3
+        assert result["max_priority"] == 3
+        assert result["health"] == "warning"
+
+    def test_build_visual_alerting_unacked_critical_stays_red(self, monkeypatch, tmp_path):
+        alert = Alert("ds1", "Critical Thing", "boom", priority=4, key="k")
+        monkeypatch.setattr(alerting_ui.alert_monitor, "check_datastore",
+                            self._stub_check_datastore([alert]))
+        result = alerting_ui.build_visual_alerting(
+            detail={"id": "ds1"},
+            alerting_config={},
+            alerting_state=self._minimal_state({}),
+            group_rules={},
+            rules_source="test",
+            state_path=tmp_path / "state.json",
+            adapter=None,
+            fetch_inventory=False,
+        )
+        assert result["alerts"][0]["priority"] == 4
+        assert result["alerts"][0]["effective_priority"] == 4
+        assert result["max_priority"] == 4
+        assert result["health"] == "critical"

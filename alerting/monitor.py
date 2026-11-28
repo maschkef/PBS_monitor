@@ -66,6 +66,7 @@ from alerting.notification import (
     _ntfy_header_safe,  # noqa: F401 — re-export
     append_notification_log,
     format_bytes,
+    is_acknowledged,
     is_quiet_hours,
     send_ntfy,
     should_alert,
@@ -1538,7 +1539,10 @@ def run_check(config, state):
     # - Only heartbeat_url: ping on success, no ping on alerts — the heartbeat timeout
     #   itself signals the problem to the monitoring tool (e.g. Uptime Kuma push monitor).
     # - Only heartbeat_fail_url: ping it on alerts, nothing on success.
-    has_alerts = bool(all_alerts)
+    # Acknowledged alerts are excluded so an operator-silenced problem does not
+    # keep the external monitor red. Cooldown is intentionally NOT filtered —
+    # a cooled-down alert still represents a real, unresolved issue.
+    has_alerts = any(not is_acknowledged(state, a.key) for a in all_alerts)
     if heartbeat_fail_url and heartbeat_url:
         ping_url = heartbeat_fail_url if has_alerts else heartbeat_url
     elif heartbeat_fail_url:

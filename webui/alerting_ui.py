@@ -209,20 +209,26 @@ def build_visual_alerting(
     schedule_summary = ds_state.get("schedule_summary") or {}
 
     ack_map = alerting_state.get("acknowledged_alerts") or {}
-    serialized_alerts = [
-        {
+    serialized_alerts = []
+    for alert in alerts:
+        ack = ack_map.get(alert.key)
+        # Acknowledged critical alerts are visually downgraded to warning
+        # (yellow) so operators can see the problem is tracked without the
+        # dashboard screaming red. The raw priority is preserved for sorting
+        # and audit.
+        effective_priority = 3 if (ack and alert.priority >= 4) else alert.priority
+        serialized_alerts.append({
             "key": alert.key,
             "title": alert.title,
             "message": alert.message,
             "priority": alert.priority,
+            "effective_priority": effective_priority,
             "tags": alert.tags,
             "scope": getattr(alert, "scope", "datastore"),
             "group_rule_key": getattr(alert, "group_rule_key", None),
-            "acknowledgement": ack_map.get(alert.key),
-        }
-        for alert in alerts
-    ]
-    max_priority = max((alert["priority"] for alert in serialized_alerts), default=0)
+            "acknowledgement": ack,
+        })
+    max_priority = max((alert["effective_priority"] for alert in serialized_alerts), default=0)
     ds_state["active_group_alerts"] = [
         alert
         for alert in serialized_alerts

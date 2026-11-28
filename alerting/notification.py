@@ -117,28 +117,44 @@ def is_quiet_hours(config):
     return now >= start or now <= end
 
 
+def is_acknowledged(state, alert_key, now_utc=None):
+    """Return True if *alert_key* has an active acknowledgement in *state*.
+
+    Read-only: does NOT mutate ``state["acknowledged_alerts"]``. Pruning of
+    expired/resolved entries is the responsibility of the auto-clear block
+    in ``run_check()``.
+    """
+    from alerting.schedule import parse_iso  # avoid top-level circular import
+    if now_utc is None:
+        now_utc = datetime.now(UTC)
+    ack_entry = (state.get("acknowledged_alerts") or {}).get(alert_key)
+    if not isinstance(ack_entry, dict):
+        return False
+    if ack_entry.get("until_resolved"):
+        return True
+    ack_expires_raw = ack_entry.get("expires_at")
+    if not ack_expires_raw:
+        return False
+    try:
+        ack_expires_dt = parse_iso(ack_expires_raw)
+    except (TypeError, ValueError):
+        return False
+    if ack_expires_dt.tzinfo is None:
+        ack_expires_dt = ack_expires_dt.replace(tzinfo=UTC)
+    return now_utc < ack_expires_dt.astimezone(UTC)
+
+
 def should_alert(config, state, alert_key):
     """Return True if the alert cooldown has expired for *alert_key*."""
     from alerting.schedule import parse_iso  # avoid top-level circular import
     now_utc = datetime.now(UTC)
 
+    if is_acknowledged(state, alert_key, now_utc=now_utc):
+        return False
+    # Clean up stale entries that is_acknowledged() rejected (expired or
+    # malformed time-bound acks) so the state file doesn't grow unbounded.
     ack_map = state.get("acknowledged_alerts") or {}
-    ack_entry = ack_map.get(alert_key)
-    if isinstance(ack_entry, dict):
-        if ack_entry.get("until_resolved"):
-            return False
-        ack_expires_raw = ack_entry.get("expires_at")
-        if ack_expires_raw:
-            try:
-                ack_expires_dt = parse_iso(ack_expires_raw)
-            except (TypeError, ValueError):
-                ack_expires_dt = None
-            if ack_expires_dt is not None:
-                if ack_expires_dt.tzinfo is None:
-                    ack_expires_dt = ack_expires_dt.replace(tzinfo=UTC)
-                if now_utc < ack_expires_dt.astimezone(UTC):
-                    return False
-        # Stale ack (no until_resolved, expired or unparseable) — drop it.
+    if alert_key in ack_map:
         ack_map.pop(alert_key, None)
 
     suppress_map = state.get("alert_suppress_until") or {}
