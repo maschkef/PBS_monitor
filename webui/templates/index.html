@@ -19,9 +19,13 @@
     </script>
     <style>
         :root {
+            color-scheme: dark;
+            accent-color: var(--blue);
             --bg: #0f0f13;
             --card: #1a1a24;
             --card-hover: #22222e;
+            --surface1: rgba(255, 255, 255, 0.025);
+            --surface2: rgba(255, 255, 255, 0.05);
             --border: #2a2a3a;
             --text: #e0e0e8;
             --text-dim: #8888a0;
@@ -47,10 +51,17 @@
             --note-text: #93c5fd;
         }
 
+        :root.theme-dark {
+            color-scheme: dark;
+        }
+
         :root.theme-light {
+            color-scheme: light;
             --bg: #f1f5f9;
             --card: #ffffff;
             --card-hover: #f8fafc;
+            --surface1: #f8fafc;
+            --surface2: #f1f5f9;
             --border: #e2e8f0;
             --text: #0f172a;
             --text-dim: #475569;
@@ -78,9 +89,12 @@
 
         @media (prefers-color-scheme: light) {
             :root:not(.theme-dark) {
+                color-scheme: light;
                 --bg: #f1f5f9;
                 --card: #ffffff;
                 --card-hover: #f8fafc;
+                --surface1: #f8fafc;
+                --surface2: #f1f5f9;
                 --border: #e2e8f0;
                 --text: #0f172a;
                 --text-dim: #475569;
@@ -1632,6 +1646,17 @@
         .host-override-row select {
             width: 100%;
             box-sizing: border-box;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 0.4rem;
+            color: var(--text);
+            padding: 0.4rem 0.6rem;
+            font-size: 0.83rem;
+        }
+        .host-override-row input:focus,
+        .host-override-row select:focus {
+            outline: none;
+            border-color: var(--blue);
         }
 
         /* ── Blocking refresh-error modal ────────────────────── */
@@ -1731,6 +1756,8 @@
             overflow-y: auto;
             flex: 1 1 auto;
             min-height: 0;
+            padding-right: 0.25rem;
+            padding-bottom: 0.25rem;
         }
         .tooltip-icon .tooltip-text {
             display: none;
@@ -1775,16 +1802,22 @@
         .source-editor {
             border: 1px solid var(--border);
             border-radius: 0.45rem;
-            padding: 0.85rem 1rem;
-            margin-bottom: 0.9rem;
+            padding: 0.7rem 0.9rem;
+            margin-bottom: 0.7rem;
             background: var(--surface1);
+        }
+        .source-fieldset {
+            border: none;
+            margin: 0;
+            padding: 0;
+            min-width: 0;
         }
         .source-editor-header {
             display: flex;
             align-items: center;
             gap: 0.75rem;
             flex-wrap: wrap;
-            margin-bottom: 0.65rem;
+            margin-bottom: 0.5rem;
         }
         .source-editor-header .source-id {
             font-family: 'Courier New', monospace;
@@ -1818,7 +1851,12 @@
         }
         .source-editor-body {
             display: grid;
-            gap: 0.65rem;
+            gap: 0.45rem;
+        }
+        .src-cloud-fields,
+        .src-pbs-fields {
+            display: grid;
+            gap: 0.45rem;
         }
         .source-editor-body .form-group {
             margin-bottom: 0;
@@ -2321,7 +2359,7 @@
           <div class="form-group">
             <label>Replication stale multiplier <span class="tooltip-icon">i<span class="tooltip-text">Replication-stale alerts fire when the lag exceeds max(interval + grace, interval × multiplier). Example: at a 60-min interval and multiplier 2.0, an alert fires after 120 min. Must be greater than 1.0. Default: 2.0.</span></span></label>
             <div class="input-group">
-              <input type="number" id="cfg-thr-replication-mult" min="1.01" step="0.1">
+              <input type="number" id="cfg-thr-replication-mult" min="1.01" step="0.01">
               <span class="input-suffix">× interval</span>
             </div>
           </div>

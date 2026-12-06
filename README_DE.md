@@ -2,28 +2,35 @@
 
 > **[English Version](README.md)**
 
-Monitoring-Tools für [remote-backups.com](https://remote-backups.com) Datastores. Primär entwickelt und getestet für Proxmox Backup Server (PBS) Datastores. Die Web UI zeigt zusätzlich rsync-, SFTP- und ZFS-recv-Backupdaten an, sofern vorhanden; das Alerting-Script unterstützt ausschließlich PBS.
+Monitoring-Tools für [remote-backups.com](https://remote-backups.com) Cloud-Datastores sowie lokale/selbstgehostete Proxmox Backup Server (PBS) Instanzen — gemeinsam oder jeweils eigenständig nutzbar. Die Web UI zeigt für remote-backups.com-Datastores zusätzlich rsync-, SFTP- und ZFS-recv-Backupdaten an, sofern vorhanden; das automatisierte Alerting wertet PBS-Datastores über Cloud- und lokale Quellen hinweg aus.
 
 Zwei unabhängige Werkzeuge:
 
-1. **Web UI** — Dark-Theme Dashboard zur ad-hoc Statusprüfung aller Datastores
-2. **Alerting** — Automatisiertes Monitoring mit Push-Benachrichtigungen via [ntfy](https://ntfy.sh)
+1. **Web UI** — Dark-/Light-Theme-Dashboard für ad-hoc Statusprüfungen, Backup-Browsing und Verlaufsdiagramme über alle konfigurierten Quellen
+2. **Alerting** — Automatisiertes Monitoring mit Push-Benachrichtigungen via [ntfy](https://ntfy.sh) und optionalen Heartbeat-Pings
 
 Die Web UI kann dieselben Alarmzustände zusätzlich visuell darstellen, das
 eigentliche Alerting-Script bleibt aber vollständig eigenständig und ist für
-den unabhängigen Betrieb per Cron oder ähnlichem Scheduler gedacht.
+den unabhängigen Betrieb per Cron, Systemd oder Docker gedacht.
 
 **Integration**: Wenn beide Tools aktiv sind, kann die Web UI zur Konfiguration
-des Alerting-Systems verwendet werden (Zeitpläne, Schwellwerte, ignorierte Gruppen,
+des Alerting-Systems verwendet werden (Quellen, Zeitpläne, Schwellwerte, ignorierte Gruppen,
 ntfy-Einstellungen) über eine Web-Oberfläche anstatt manueller Bearbeitung der
 Konfigurationsdateien.
 
-Beide nutzen die [Monitoring API](https://api.remote-backups.com/reference#tag/monitoring-datastores) von remote-backups.com.
+Beide nutzen die [Monitoring API](https://api.remote-backups.com/reference#tag/monitoring-datastores) von remote-backups.com und/oder die native Proxmox Backup Server API.
 
-![Python](https://img.shields.io/badge/python-3.9+-green)
+![Python](https://img.shields.io/badge/python-3.11+-green)
 ![Docker](https://img.shields.io/badge/docker-verfügbar-blue)
 
-![Dashboard Übersicht](screenshots/02_overview.jpg)
+![Dashboard Übersicht](screenshots/02_overview-dark.png)
+
+<details>
+<summary>☀️ Light-Mode-Vorschau</summary>
+
+![Dashboard Übersicht (Light Mode)](screenshots/03_overview-light.png)
+
+</details>
 
 > [!TIP]  
 > **🐳 Docker-Bereitstellung:** Docker-Unterstützung ist verfügbar und wurde bei mir erfolgreich getestet.
@@ -59,8 +66,9 @@ Beide nutzen die [Monitoring API](https://api.remote-backups.com/reference#tag/m
 - Python 3.11+
 
 **Allgemein:**
-- Ein [remote-backups.com](https://remote-backups.com) Account mit mindestens einem Datastore
-- Ein Monitoring API Token (generierbar unter [Dashboard → Settings → Security](https://dashboard.remote-backups.com/settings/security))
+- Mindestens eine Datastore-Quelle:
+  - Ein [remote-backups.com](https://remote-backups.com) Account mit Monitoring API Token (generierbar unter [Dashboard → Settings → Security](https://dashboard.remote-backups.com/settings/security)), **und/oder**
+  - Ein lokaler Proxmox Backup Server mit API-Token (`Datastore.Audit` + `Sys.Audit`)
 
 ## Setup
 
@@ -100,7 +108,16 @@ Anschließend das Token in `.env` eintragen (Format `USER@REALM!TOKENID:SECRET`,
 PBS_HOME_TOKEN=root@pam!monitor:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 ```
 
-Alerting-Daemon und Web UI nach dem `.env`-Edit neu starten. Für selbstsignierte TLS-Zertifikate den SHA-256-Fingerprint via `fingerprint`-Feld pinnen — Details siehe [docs/pbs_source.md](docs/pbs_source.md). Der *Settings → Sources*-Tab des Web UI bietet dieselbe Konfiguration grafisch, ohne JSON von Hand zu bearbeiten.
+Alerting-Daemon und Web UI nach dem `.env`-Edit neu starten. Für selbstsignierte TLS-Zertifikate den SHA-256-Fingerprint via `fingerprint`-Feld pinnen — Details siehe [docs/pbs_source.md](docs/pbs_source.md). Der Tab **Settings → Sources** der Web UI bietet dieselbe Konfiguration grafisch ohne JSON-Bearbeitung, zeigt ob die referenzierten Umgebungsvariablen gesetzt sind (`✓ API_KEY set` / `✓ PBS_HOMELAB_TOKEN set`) und enthält einen 4-stufigen Live-Verbindungstest (**Settings**, **API reachable**, **Credentials & permissions**, **Datastore discovery**):
+
+![Sources-Einstellungen](screenshots/15_settings-sources.png)
+
+<details>
+<summary>🎬 Live-Verbindungstest als Demo ansehen</summary>
+
+![Demo: Source-Verbindungstest](screenshots/demos/sources_connection_test.gif)
+
+</details>
 
 ---
 
@@ -122,32 +139,65 @@ Dashboard öffnen: [http://127.0.0.1:5111](http://127.0.0.1:5111)
 <details>
 <summary><strong>Features</strong></summary>
 
+- **Multi-Source-Dashboard** — zeigt `remote-backups.com` Cloud-Datastores (Cloud-Icon-Badge) und lokale PBS-Instanzen (Server-Icon-Badge) gemeinsam in einer Ansicht, mit Fehlerisolierung je Quelle
 - **Storage-Gauge** mit Farbcodierung (grün < 80% < gelb < 90% < rot)
 - **GC- & Verification-Status** als Badges mit Zeitangaben (letzte Ausführung, nächster Lauf)
 - **Retention-Policy** — Übersicht der Prune-Konfiguration (keep last/hourly/daily/weekly/monthly/yearly)
 - **Autoscaling-Konfiguration** — Schwellwerte und Modus
 - **Light / Dark Mode** — passt sich automatisch an das System-Theme an, inkl. manuellem Toggle (🌓) im Header
 - **Immutable Backup & Replication Status**
-- **Backup Browser** — PBS-Namespaces, spezifische Backup-Gruppen, Snapshots und andere Protokolle (rsync, sftp, zfs-recv) direkt in der UI durchsuchen; jeder Snapshot zeigt seinen Verifikationsstatus (verified / verify failed / unverified)
+- **Backup Browser** — PBS-Namespaces, spezifische Backup-Gruppen, Snapshots und andere Protokolle (rsync, sftp, zfs-recv) direkt in der UI durchsuchen; jeder Snapshot zeigt Größe, Dateianzahl und seinen Verifikationsstatus (`✓ verified` / verify failed / unverified)
 
   <details>
-  <summary>Screenshots anzeigen</summary>
+  <summary>Screenshot & Demo anzeigen</summary>
 
-  ![Backup Browser](screenshots/05_backups-browser.jpg)
-  ![Backup Browser Details](screenshots/06_backups-browser-details.jpg)
+  ![Backup Browser](screenshots/05_backup-browser.png)
+  ![Demo: Backup-Browser & Status-Feed](screenshots/demos/backup_browser_and_status.gif)
 
   </details>
 
-- **Alerting-Konfiguration** — wenn das Alerting-System aktiv ist, bietet die Web UI eine vollständige Oberfläche zur Konfiguration aller Alerting-Einstellungen: Zeitpläne, Schwellwerte, ignorierte Gruppen, ntfy-Einstellungen, Ruhezeiten, Benachrichtigungs-Prioritäten und mehr
+- **Alerting-Konfiguration** — wenn das Alerting-System aktiv ist, bietet die Web UI eine vollständige Oberfläche zur Konfiguration aller Alerting-Einstellungen: Quellen, Zeitpläne, Schwellwerte, ignorierte Gruppen, ntfy-Einstellungen, Ruhezeiten, Benachrichtigungs-Prioritäten und mehr
 - **Editierbare Gruppen-Schedules** — gelernte Zeitpläne können in der Web UI geprüft, angepasst und gesperrt werden; Intervall-Schedules unterstützen eine optionale Ankerzeit (z. B. `06:00` → Backups erwartet um 06:00, 08:00, 10:00 …)
 - **Nächstes Backup** — jede Backup-Gruppe im Alerting-Panel zeigt den berechneten nächsten erwarteten Backup-Zeitpunkt basierend auf dem aktiven Schedule
 - **Ignorierte Gruppen** — Alerts für spezifische Backup-Gruppen direkt über das Web-Interface stummschalten; ignorierte Gruppen werden in einer ausklappbaren Liste angezeigt und können jederzeit reaktiviert werden (Unignore)
-- **Usage-History-Chart** — Liniendiagramm pro Datastore mit linker %-Achse und rechter SI-Byte-Achse, Polylinien für Verwendung in %, verwendete Bytes und Gesamtgröße (Referenzlinie), interaktivem Tooltip mit vertikalem Crosshair zum nächstgelegenen Sample und einem Range-Selektor (7d / 30d / 90d / 365d / all). **Ziehen innerhalb des Charts** zoomt in ein eigenes Zeitfenster (in der Meta-Line mit Reset-Button angezeigt); **Klick auf einen Legenden-Eintrag** blendet einzelne Serien ein- oder aus (verwendet %, Datenpunkte, verwendete Bytes, Gesamtgröße, warn/crit-Schwellen — Datenpunkte sind standardmäßig ausgeblendet). Der Alerting-Daemon persistiert Samples getiert in den State (raw → stündlich → 6-stündlich → täglich per Median-Aggregation), sodass die Historie deutlich über das Live-Fenster der API hinauswächst; Retention und Sampling sind im Settings-Tab **Usage History** konfigurierbar
-- **Rescale-History** — Timeline von Autoscaling-Events und manuellen Resizes mit konfigurierbarem Zeitraum (7d / 14d / 30d / 90d / 365d / all, Standard 30d); der Alerting-Daemon fügt neue Events in den lokalen State ein, sodass die Historie im Diagramm über das ~30-Tage-Fenster der API hinauswächst
+- **Usage-History-Chart & PBS-RRD-Backfill** — Liniendiagramm pro Datastore mit linker %-Achse und rechter SI-Byte-Achse, Polylinien für Verwendung in %, verwendete Bytes und Gesamtgröße (Referenzlinie), interaktivem Tooltip mit vertikalem Crosshair zum nächstgelegenen Sample und einem Range-Selektor (7d / 30d / 90d / 365d / all). **Ziehen innerhalb des Charts** zoomt in ein eigenes Zeitfenster (in der Meta-Line mit Reset-Button angezeigt); **Klick auf einen Legenden-Eintrag** blendet einzelne Serien ein- oder aus (verwendet %, Datenpunkte, verwendete Bytes, Gesamtgröße, Backfill, warn/crit-Schwellen — Datenpunkte sind standardmäßig ausgeblendet). Der Alerting-Daemon persistiert Samples getiert in den State (raw → stündlich → 6-stündlich → täglich per Median-Aggregation), sodass die Historie deutlich über das Live-Fenster der API hinauswächst; bei lokalen PBS-Quellen importiert der erste Monitor-Lauf (oder der Button **Reimport history** im Chart-Header) zusätzlich die historische Auslastung direkt aus den nativen RRD-Daten des PBS (`day`/`month`/`year`/`decade`) und stellt sie als gestrichelte `Backfill (PBS RRD)`-Linie neben den regulär gepollten Werten dar. Retention und Sampling sind im Settings-Tab **Usage History** konfigurierbar
+
+  <details>
+  <summary>Screenshot & interaktive Zoom-Demo anzeigen</summary>
+
+  ![Usage-History-Chart](screenshots/06_usage-history-chart.png)
+  ![Demo: Usage-History-Zoom](screenshots/demos/usage_history_zoom.gif)
+
+  </details>
+
+- **Rescale-History** — Timeline von Autoscaling-Events und manuellen Resizes mit konfigurierbarem Zeitraum (7d / 14d / 30d / 90d / 365d / all, Standard 30d); der Alerting-Daemon fügt neue Events in den lokalen State ein, sodass die Marker im Diagramm über das ~30-Tage-Fenster der API hinaus erhalten bleiben
 - **Benachrichtigungs-Log** — persistente History aller gesendeten Alerts (inkl. Test-Benachrichtigungen); über den **📋 Log**-Button in der Kopfzeile einsehbar, komplett löschbar oder zeilenweise entfernbar
+
+  <details>
+  <summary>Screenshot anzeigen</summary>
+
+  ![Benachrichtigungs-Log](screenshots/07_notification-log.png)
+
+  </details>
+
 - **About-Tab** — zeigt aktuelle laufende Version und Umgebung (Docker/Native) inklusive manuellem GitHub-Release-Updatecheck
-- **Visuelles Alerting** — aktuelle Alarmzustände und gelernte Backup-Fenster direkt im Dashboard
-- **Platform-Status-Integration** — Footer-Links zu remote-backups.com und zur öffentlichen Statusseite; über den Header-Eintrag **Status Feed** öffnet sich ein Modal mit den aktuellen Incidents und Wartungen von `status.remote-backups.com` (Tabs für laufend/behoben, Badges für Incident/Maintenance, Chips für betroffene Hosts, „only my hosts"-Filter auf Basis der konfigurierten Host-Overrides). Ein ausblendbarer Banner über dem Dashboard erscheint, sobald der aggregierte Plattform-Status nicht operational ist oder ein konfigurierter Host in einem offenen Incident auftaucht
+
+  <details>
+  <summary>Screenshot anzeigen</summary>
+
+  ![About-Tab](screenshots/17_settings-about.png)
+
+  </details>
+
+- **Visuelles Alerting** — aktuelle Alarmzustände, Quittierungs-Steuerung und gelernte Backup-Fenster direkt im Dashboard
+- **Platform-Status-Integration** — Footer-Links zu remote-backups.com und zur öffentlichen Statusseite; der Footer-Link **Status Feed** (oder ein Klick auf das gelbe Incident-Banner über dem Dashboard) öffnet ein Modal mit den aktuellen Incidents und Wartungen von `status.remote-backups.com` (Status-Pill, Badges für `ONGOING`/`RESOLVED` und `INCIDENT`/`MAINTENANCE`, Chips für betroffene Hosts sowie dem Filter **Only my hosts** auf Basis der konfigurierten Host-Overrides). Ein gelbes Banner erscheint über dem Dashboard, sobald der aggregierte Plattform-Status nicht operational ist oder ein konfigurierter Host in einem offenen Incident auftaucht
+
+  <details>
+  <summary>Screenshot anzeigen</summary>
+
+  ![Status-Feed-Modal](screenshots/08_status-feed.png)
+
+  </details>
 - **Platform-Stats** — Gesamtspeicher, Backup-Count und Traffic der Plattform
 - **Zweistufige Aktualisierung** — der **⟳ Refresh**-Button führt eine vollständige Aktualisierung durch (alle Daten inkl. Rescale-Log, Backup-Inventar und Platform-Stats); der **Auto-Refresh**-Timer lädt dagegen nur häufig wechselnde Daten nach (Speicher-Metriken, GC-/Verification-Zeitangaben, Replikations-Sync, Alerting-Zustand). Das reduziert die API-Aufrufe beim automatischen Refresh von ~22+ auf ~4 (bei einem typischen Account mit drei Datastores). Über jeden Button und das Intervall-Dropdown zeigt ein Tooltip, was dabei geladen bzw. ausgelassen wird.
 - **Auto-Refresh** Toggle mit konfigurierbaren Intervallen von 5 bis 30 Minuten, Standard: 10 Minuten
@@ -169,7 +219,7 @@ WEBUI_SECRET_KEY=
 
 Wenn `WEBUI_PASSWORD` gesetzt ist, werden nicht eingeloggte Besucher zur Login-Seite weitergeleitet. Leer lassen, wenn die Zugangskontrolle bereits auf Netzwerkebene erfolgt (z. B. Traefik + OAuth2-Proxy).
 
-![Login-Seite](screenshots/01_login.jpg)
+![Login-Seite](screenshots/01_login.png)
 
 </details>
 
@@ -219,7 +269,9 @@ Ein Monitoring-Script das regelmäßig den Status prüft und bei Problemen Push-
 Dieses Script ist absichtlich unabhängig von der Web UI, damit es eigenständig
 auf einem Server per Cron laufen kann.
 
-![Alerting Übersicht](screenshots/03_alerting.jpg)
+![Alerting Übersicht](screenshots/04_alerting-panel.png)
+
+*Visuelles Alerting-Panel mit aktiven und quittierten Alerts, gelernten/gesperrten Gruppen-Schedules, ignorierten Gruppen sowie der lokalen PBS-Datastore-Karte darunter.*
 
 ### Setup
 
@@ -241,6 +293,8 @@ python -m alerting.monitor --daemon 1800
 <details>
 <summary><strong>Features</strong></summary>
 
+- **Multi-Source-Monitoring & PBS-RRD-Backfill** — prüft sowohl `remote-backups.com` Cloud-Datastores als auch lokale Proxmox Backup Server; importiert beim ersten Lauf die native PBS-RRD-Historie, sodass Verlaufsdiagramme direkt gefüllt starten
+- **Alert-Quittierung (Acknowledge)** — bekannte aktive Alarme direkt im visuellen Alerting-Panel mit Ablaufzeit oder „until resolved"-Bedingung und optionaler Notiz stummschalten (`Acknowledge` / `Unacknowledge`); quittierte Alerts bleiben mit `Acknowledged (expires in ...)`-Badge sichtbar und lösen keinen externen Heartbeat-Fail-Ping aus
 - **Storage-Überwachung** — Warnung bei 80%, kritisch bei 90%
 - **GC-Überwachung** — Alert bei Fehler oder wenn GC überfällig ist (> 36h)
 - **Verification-Überwachung** — Alert bei Fehler oder überfällig (> 14 Tage)
@@ -262,7 +316,7 @@ python -m alerting.monitor --daemon 1800
 - **Persistenter State** — versionierte Snapshot-Historie pro Backup-Gruppe
 - **Benachrichtigungs-History-Log** — jeder versendete Alert (inkl. Test-Benachrichtigungen aus der Web UI) wird an `notification_log.json` angehängt; über das 📋 Log-Panel der Web UI einsehbar und löschbar
 
-![Alerting Details](screenshots/04_alerting-details.jpg)
+![Demo: Alerting-Workflow](screenshots/demos/alerting_workflow.gif)
 
 </details>
 
@@ -283,13 +337,23 @@ Wenn du das Web UI Tool verwendest (siehe oben), kannst du alle Alerting-Einstel
 
 5. Alert-Prioritäten unter **Notifications → Alert Priorities** festlegen: die Selektoren **Warning** und **Critical** setzen die Standard-Priorität je Schweregrad. Unter **Per-Alert Priority Overrides** kann die Priorität für einzelne Alert-Typen individuell überschrieben werden (z. B. "All Backups Gone" immer auf Urgent, "GC Never Ran" stumm stellen oder einen Typ auf `ignore` setzen und vollständig unterdrücken). Dieselbe Skala 1–5 gilt auch für **Quiet Hours → Minimum priority to send**.
 
-   ![Benachrichtigungen & Alert-Prioritäten](screenshots/07_settings-notifications.jpg)
+   ![Benachrichtigungen & Alert-Prioritäten](screenshots/09_settings-notifications.png)
 
-6. Weitere Einstellungen nach Bedarf anpassen (Schwellwerte, Ruhezeiten, Schedule-Learning, Daemon-Intervall, etc.)
+6. Weitere Einstellungen nach Bedarf anpassen (Schwellwerte, Ruhezeiten, Schedule-Learning, Usage History, Status Feed, Sources, Daemon-Intervall, etc.)
 
-   ![Schwellwert-Einstellungen](screenshots/08_settings-thresholds.jpg)
-   ![Quiet Hours](screenshots/09_settings-quiet-hours.jpg)
-   ![Schedule-Learning](screenshots/10_settings-schedule-learning.jpg)
+   ![Schwellwert-Einstellungen](screenshots/10_settings-thresholds.png)
+   ![Quiet Hours](screenshots/11_settings-quiet-hours.png)
+   ![Schedule-Learning](screenshots/12_settings-schedule-learning.png)
+
+   <details>
+   <summary>Weitere Settings-Tabs (Usage History, Status Feed, Sources, About)</summary>
+
+   ![Usage-History-Einstellungen](screenshots/13_settings-history.png)
+   ![Status-Feed-Einstellungen](screenshots/14_settings-status-feed.png)
+   ![Sources-Einstellungen](screenshots/15_settings-sources.png)
+   ![About-Einstellungen](screenshots/17_settings-about.png)
+
+   </details>
 
 7. Einstellungen speichern
 
@@ -314,8 +378,8 @@ Alternativ die `alerting/config.json` direkt bearbeiten. Alle verfügbaren Param
 */30 * * * * cd /path/to/PBS_monitor && /path/to/PBS_monitor/.venv/bin/python -m alerting.monitor >> /var/log/pbs-monitor.log 2>&1
 ```
 
-![Cron-Einstellungen (ohne Docker)](screenshots/11_settings-cron-no-docker.jpg)
-![Cron-Einstellungen (Docker)](screenshots/12_settings-cron-docker.jpg)
+![Cron-Einstellungen (ohne Docker)](screenshots/16_settings-cron-no-docker.png)
+![Cron-Einstellungen (Docker)](screenshots/16_settings-cron-docker.png)
 
 **Systemd Service (Alternative für Dauerbetrieb)**
 
@@ -419,6 +483,13 @@ Bei manueller Konfiguration (Option 2 oben) wird die Datei `alerting/config.json
     "rescale_history_max_entries": 1000
   },
 
+  "_comment_pbs_backfill": "Einmaliger Import der nativen RRD-Historie eines PBS-Datastores beim ersten erfolgreichen Poll (sowie jederzeit über den Button 'Reimport history' in der Web UI). Füllt das Usage-History-Chart mit vergangenen Samples.",
+  "pbs_backfill": {
+    "enabled": true,
+    "timeframes": ["day", "month", "year", "decade"],
+    "cf": "AVERAGE"
+  },
+
   "_comment_status_feed": "Reichert Backup-/API-bezogene Alerts mit Kontext von der remote-backups.com-Statusseite an. Wenn ein Backup-bezogener Alert feuert, holt der Daemon den Status-Feed (prozessintern gecached) und hängt aktuell offene oder zeitlich überlappende Incidents für den konfigurierten Host an. 'url' zeigt auf den JSON-Feed. 'cache_minutes' begrenzt wie oft der Feed neu geholt wird. 'lookback_minutes' steuert, wie weit zurück ab Alert-Zeitpunkt ein Incident noch als 'möglicherweise verwandt' gilt. 'default_host' ist der globale Fallback-Host für das Matching (z. B. 'dus1-1.pbs-host.de'); Overrides pro Datastore / Namespace liegen in 'host_overrides'.",
   "status_feed": {
     "enabled": true,
@@ -429,12 +500,18 @@ Bei manueller Konfiguration (Option 2 oben) wird die Datei `alerting/config.json
   },
 
   "_comment_host_overrides": "Overrides pro Datastore (und optional pro Namespace) für den Host, der beim Matchen gegen den Status-Feed benutzt wird. Jeder Eintrag: {datastore_id, namespace, host}. Ein leerer Namespace gilt für den gesamten Datastore. Aufgelöst wird vom spezifischsten Treffer: (datastore_id, namespace) > (datastore_id, '') > status_feed.default_host.",
-  "host_overrides": []
+  "host_overrides": [],
+
+  "_comment_sources": "Optionale Liste von Datastore-Quellen (Cloud + lokaler PBS). Leer [] lassen, um das Top-Level-Feld api_base als einzelne implizite remote_backups-Quelle zu nutzen.",
+  "sources": []
 }
 ```
 
 Manuelle und gesperrte Gruppen-Schedules werden separat in `alerting/group_rules.json` gespeichert.
 Unterstützte manuelle Schedule-Typen sind `daily`, `weekly` und `interval`.
+
+> [!TIP]
+> **Einfache Konfiguration**: Alle untenstehenden Parameter lassen sich bequem über die Web UI (⚙️ Alerting-Konfiguration) einstellen, wenn beide Tools laufen, statt die JSON-Dateien manuell zu bearbeiten.
 
 | Parameter | Beschreibung |
 |-----------|-------------|
@@ -473,18 +550,22 @@ Unterstützte manuelle Schedule-Typen sind `daily`, `weekly` und `interval`.
 | `storage_history.daily_retention_days` | Retention für den täglichen Tier. `null` (Standard) behält tägliche Mediane dauerhaft; sonst ein positiver Integer in Tagen |
 | `storage_history.min_sample_interval_seconds` | Mindestabstand zwischen Rohsamples; Dedup bei schnellen Daemon-Reruns (Standard: `300`, Minimum `60`) |
 | `storage_history.rescale_history_max_entries` | Maximale Anzahl pro Datastore gespeicherter Plan-Rescale-Events (werden als Marker im Usage-History-Chart dargestellt, Standard: `1000`). Alle `storage_history.*`-Werte sind in der Web UI im Settings-Tab **Usage History** konfigurierbar |
+| `pbs_backfill.enabled` | Einmaligen Import der nativen PBS-RRD-Nutzungshistorie beim ersten erfolgreichen Poll oder über **Reimport history** in der Web UI aktivieren (Standard: `true`) |
+| `pbs_backfill.timeframes` | Abzurufende PBS-RRD-Zeiträume (Standard: `["day", "month", "year", "decade"]`; gültig: `hour`, `day`, `week`, `month`, `year`, `decade`) |
+| `pbs_backfill.cf` | PBS-RRD-Konsolidierungsfunktion (`AVERAGE` oder `MAX`, Standard: `AVERAGE`) |
 | `status_feed.enabled` | Anreicherung der Alerts mit Kontext aus dem remote-backups.com-Status-Feed aktivieren (Standard: `true`). Wenn deaktiviert, finden keine Fetches statt und Alerts werden unverändert versendet |
 | `status_feed.url` | URL des JSON-Status-Feeds (Standard: `https://status.remote-backups.com/index.json`). Muss eine `http://`- oder `https://`-URL sein, max. 2048 Zeichen |
 | `status_feed.cache_minutes` | Wie lange ein erfolgreich geholter Feed prozessintern gecached wird, bevor er erneut geladen wird. Bereich `1`–`1440`, Standard: `10` |
 | `status_feed.lookback_minutes` | Wie weit zurück (ab Alert-Zeitpunkt) ein bereits behobener Incident noch als „möglicherweise verwandt" gilt und an einen Alert angehängt wird. Bereich `5`–`10080`, Standard: `120` |
 | `status_feed.default_host` | Globaler Fallback-Host für das Status-Feed-Matching (z. B. `dus1-1.pbs-host.de`). Leer bedeutet: kein Match, es sei denn `host_overrides` liefert einen. Max. 253 Zeichen |
 | `host_overrides` | Liste von `{datastore_id, namespace, host}`-Einträgen, die den Host für das Status-Feed-Matching überschreiben. Leerer `namespace` gilt für den gesamten Datastore; der spezifischste Treffer gewinnt. Einträge müssen pro `(datastore_id, namespace)`-Paar eindeutig sein. In der Web UI im Settings-Tab **Status Feed** konfigurierbar |
+| `sources` | Optionale Liste von Datastore-Quellen (`type: "remote_backups"` oder `"pbs"`). Leer `[]` lassen, um das Top-Level-Feld `api_base` als implizite Cloud-Quelle zu nutzen. In der Web UI unter **Settings → Sources** konfigurierbar — siehe [docs/pbs_source.md](docs/pbs_source.md) |
 
 Folgende Werte können auch als Umgebungsvariablen gesetzt werden (in `.env` oder der Shell):
 
 | Umgebungsvariable | Beschreibung |
 |-------------------|--------------|
-| `API_KEY` | Monitoring-API-Token für remote-backups.com. Für beide Tools erforderlich. |
+| `API_KEY` | Monitoring-API-Token für `remote-backups.com`-Cloud-Quellen (erforderlich bei Cloud-Datastores; lokale PBS-Quellen nutzen ihr konfiguriertes `token_env`, z. B. `PBS_HOME_TOKEN`). |
 | `ALERTING_DATA_DIR` | Überschreibt das Verzeichnis, in dem `config.json`, `state.json` und `group_rules.json` gespeichert werden. Standard: das `alerting/`-Verzeichnis des Scripts. Kann in `.env` oder in der Shell gesetzt werden. In Docker-Containern wird dieser Wert automatisch gesetzt (`/app/data`). |
 | `NTFY_TOKEN` | Überschreibt den `ntfy_token` aus `config.json`. Dieser Weg ist dem Speichern des Tokens auf der Festplatte vorzuziehen (z. B. `NTFY_TOKEN=tk_yoursecrettoken`). |
 
@@ -506,8 +587,6 @@ Wenn `schedule_learning.downgrade_when_offschedule` aktiviert ist, werden Alerts
 > **Per-Alert-Overrides** (z. B. `"gc_never_ran": 2`) haben Vorrang vor Basis-Priorität und Tier-Defaults. Schlüssel auf `"ignore"` setzen um den Alert-Typ vollständig zu unterdrücken; auf `null` setzen oder weglassen um auf das Tier-Verhalten zurückzufallen.
 
 **Gültige per_alert-Schlüssel:** `gc_failed`, `gc_never_ran`, `gc_overdue`, `verification_failed`, `verification_never_ran`, `verification_overdue`, `storage_warning`, `storage_critical`, `all_backups_gone`, `snapshots_unexpectedly_removed`, `missed_backup_window`, `missed_backup_interval`, `host_offline`, `api_unreachable`, `api_unhealthy`, `monitoring_api_error`, `heartbeat_failed`, `ntfy_delivery_failed`, `immutable_disable_pending`, `replication_never_synced`, `replication_stale`
-
-💡 **Tipp:** Alle diese Parameter können einfach über die Web-UI konfiguriert werden, anstatt die JSON-Dateien manuell zu bearbeiten.
 
 </details>
 
@@ -564,41 +643,49 @@ Das Alerting persistiert deshalb jetzt die Backup-Browser-Daten pro Namespace un
 
 ```
 PBS_monitor/
-├── .env.example                    # Vorlage für API Key
+├── .dockerignore                   # Docker-Build-Ausschlüsse
+├── .env.example                    # Vorlage für Umgebungsvariablen
 ├── .gitignore
-├── docker-compose.yml               # Docker-Compose-Deployment
+├── docker-compose.yml              # Docker-Compose-Deployment
+├── pyproject.toml                  # Ruff- & Pytest-Konfiguration
+├── VERSION                         # Aktuelle Release-Version
 ├── LICENSE
 ├── README.md                       # Englische Dokumentation
 ├── README_DE.md                    # Deutsche Dokumentation
 ├── .github/
 │   └── workflows/
-│       ├── ci.yml                  # CI: Lint, Tests, Docker-Smoke-Test
+│       ├── ci.yml                  # CI: Lint, Tests, Docker-Build, Trivy, Smoke-Test
 │       └── docker-publish.yml      # CI/CD: Docker-Images bauen und veröffentlichen
-├── docker/                         # Docker-Deployment-Dateien
+├── docker/                         # Docker-Deployment- & QA-Compose-Dateien
+│   ├── docker-compose.qa.yml       # QA-Compose (demo- / live- / pbs-e2e-Profile)
+│   ├── entrypoint.sh               # Non-Root-Container-Entrypoint
 │   ├── quick-deploy.sh             # Ein-Befehl-Deploy-Script
 │   ├── alerting/
 │   │   └── Dockerfile
 │   └── webui/
 │       └── Dockerfile
-├── docs/                           # Technische Moduldokumentation
+├── docs/                           # Technische Modul- & Workflow-Dokumentation
 │   ├── architecture.md
 │   ├── alerting_monitor.md
 │   ├── alerting_normalization.md
 │   ├── alerting_notification.md
 │   ├── alerting_schedule.md
+│   ├── pbs_source.md
+│   ├── release_process.md
 │   ├── webui_alerting_ui.md
 │   ├── webui_app.md
 │   └── webui_utils.md
-├── screenshots/                    # UI-Screenshots für dieses README
-├── tests/                          # Automatisierte Tests
+├── screenshots/                    # UI-Screenshots & animierte Demo-GIFs
+│   └── demos/                      # Workflow-GIFs für dieses README
+├── tests/                          # Automatisierte Unit-, UI-E2E- & Live-Suites
 │   ├── conftest.py
-│   ├── test_auth.py
-│   ├── test_config_save.py
-│   ├── test_csrf.py
-│   ├── test_input_validation.py
-│   ├── test_secret_redaction.py
-│   ├── test_security_headers.py
-│   └── requirements.txt
+│   ├── test_*.py                   # Unit- & Integrationstests
+│   ├── ui/                         # Playwright UI/E2E-Suite (`pytest -m ui`)
+│   ├── live/                       # Read-only Live-Smoke-Suite (`pytest -m live`)
+│   ├── qa/                         # Demo-Mock-Server, Seeder & Media-Capture
+│   ├── e2e/pbs/                    # Ephemerer PBS-Testcontainer
+│   ├── requirements.txt
+│   └── requirements-ui.txt         # Optionale Playwright-Abhängigkeit für UI/Media-QA
 ├── webui/                          # Tool 1: Web Dashboard
 │   ├── app.py                      # Flask Server (Routen, Session-Handling)
 │   ├── alerting_ui.py              # Alerting-bezogene UI-Routen und Hilfsfunktionen
@@ -606,8 +693,9 @@ PBS_monitor/
 │   ├── validators.py               # Eingabeprüfung und SSRF-Schutz
 │   ├── requirements.txt
 │   ├── static/
-│   │   └── js/
-│   │       └── dashboard.js        # Dashboard-JavaScript
+│   │   ├── css/source-badges.css   # Styles für Cloud-/Lokal-Quellen-Badges
+│   │   ├── favicon.png
+│   │   └── js/dashboard.js         # Dashboard-JavaScript
 │   └── templates/
 │       ├── index.html              # Single-Page Dashboard
 │       └── login.html              # Login-Seite (bei gesetztem WEBUI_PASSWORD)
@@ -616,6 +704,14 @@ PBS_monitor/
     ├── normalization.py            # Datennormalisierungs-Hilfsfunktionen
     ├── notification.py             # ntfy-Benachrichtigungs-Versand
     ├── schedule.py                 # Schedule-Learning und Missed-Backup-Erkennung
+    ├── status_feed.py              # Status-Feed-Enrichment (remote-backups.com)
+    ├── sources/                    # Quellen-Adapter (remote_backups & lokaler PBS)
+    │   ├── base.py
+    │   ├── pbs.py                  # Lokaler PBS REST-API-Adapter
+    │   ├── pbs_calendar.py         # PBS-Schedule-Expression-Parser
+    │   ├── pbs_rrd.py              # PBS-RRD-Verlaufshistorien-Backfill
+    │   ├── registry.py             # Quellen-Konfig & Adapter-Builder
+    │   └── remote_backups.py       # remote-backups.com Monitoring-API-Adapter
     ├── requirements.txt
     ├── config.json.example         # Vorlage für Alerting-Konfiguration
     ├── config.json                 # Lokale Konfig (gitignored)

@@ -2545,6 +2545,7 @@
 
         // On mouseenter, measure the tooltip, pick above/below based on available space, pin with fixed coords.
         document.addEventListener('mouseenter', function(e) {
+            if (!e.target || typeof e.target.closest !== 'function') return;
             const icon = e.target.closest('.tooltip-icon');
             if (!icon) return;
             const tip = icon.querySelector('.tooltip-text');
@@ -2564,6 +2565,7 @@
         }, true);
 
         document.addEventListener('mouseleave', function(e) {
+            if (!e.target || typeof e.target.closest !== 'function') return;
             const icon = e.target.closest('.tooltip-icon');
             if (!icon) return;
             const tip = icon.querySelector('.tooltip-text');
@@ -2677,6 +2679,7 @@
                 zoomRect.setAttribute('width', width);
                 return;
             }
+            if (!e.target || typeof e.target.closest !== 'function') return;
             const wrap = e.target.closest('.chart-wrap');
             if (!wrap) return;
             const tip = wrap.querySelector('.chart-tooltip');

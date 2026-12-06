@@ -10,10 +10,22 @@ Rate limiting (flask-limiter) is disabled globally via ``RATELIMIT_ENABLED``
 to keep tests deterministic.
 """
 import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Shared CLI options used by both ``tests/ui/`` and ``tests/live/``."""
+    parser.addoption(
+        "--target",
+        action="store",
+        default=os.environ.get("QA_TARGET", "standalone"),
+        choices=("standalone", "docker"),
+        help="Which stack the ui/live suites drive: standalone (default) or docker.",
+    )
 
 # Ensure the project root is importable regardless of where pytest is invoked.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent

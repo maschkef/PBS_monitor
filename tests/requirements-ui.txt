@@ -1,0 +1,10 @@
+# Playwright-based UI/E2E test dependencies.
+#
+# NOT installed into the production images. Only required locally for QA
+# iteration: Playwright runs the browser from a dev virtualenv, never from
+# inside docker/webui or docker/alerting.
+#
+# Install with:
+#   pip install -r tests/requirements-ui.txt
+#   python -m playwright install chromium
+playwright>=1.47

@@ -1,0 +1,175 @@
+# QA Docker Compose for PBS_monitor.
+#
+# Supersedes the legacy docker-test/ harness. Builds webui and alerting from
+# the production Dockerfiles in docker/{webui,alerting}/, so the QA image is
+# byte-identical to what ships to GHCR — only the runtime wiring (data dir,
+# mock API, environment) differs.
+#
+# Usage:
+#   docker compose -f docker/docker-compose.qa.yml --profile demo up --build
+#   QA_LIVE_DATA_DIR=/tmp/pbs-live-data docker compose -f docker/docker-compose.qa.yml --profile live up --build
+#   docker compose -f docker/docker-compose.qa.yml --profile pbs-e2e up --build
+#
+# Profiles:
+#   demo     — self-contained world: webui + alerting + mock-api + one-shot
+#              seeder. API calls never leave the compose network.
+#   live     — read-only smoke test: webui-live + alerting-live against the
+#              user's real .env and an isolated data dir/volume (QA_LIVE_DATA_DIR,
+#              defaulting to the named volume qa-live-data), never touching qa-demo-data.
+#   pbs-e2e  — webui + alerting + a Debian-based Proxmox Backup Server
+#              fixture (tests/e2e/pbs/Dockerfile.pbs).
+
+x-webui-build: &webui-build
+  context: ..
+  dockerfile: docker/webui/Dockerfile
+
+x-alerting-build: &alerting-build
+  context: ..
+  dockerfile: docker/alerting/Dockerfile
+
+# Non-production env defaults shared by webui + alerting services.
+# Secrets like NTFY_TOKEN are intentionally omitted so Trivy / smoke tests
+# never see a credential-like string.
+x-qa-env: &qa-env
+  ALERTING_DATA_DIR: /app/data
+  PYTHONUNBUFFERED: "1"
+  DOCKER_ENV: "true"
+
+services:
+  # ─── Demo profile: seeder + mock + webui + alerting ────────────────
+  seeder:
+    profiles: ["demo"]
+    image: python:3.15-slim
+    container_name: pbs-monitor-qa-seeder
+    command: >-
+      python /qa/demo_seed.py
+      --data-dir /app/data
+      --mock-api-base http://mock-api:8080
+    environment:
+      DEMO_RUN_NOW: "${DEMO_RUN_NOW:-}"
+    volumes:
+      - ../tests/qa:/qa:ro
+      - qa-demo-data:/app/data
+    restart: "no"
+
+  mock-api:
+    profiles: ["demo"]
+    image: python:3.15-slim
+    container_name: pbs-monitor-qa-mock
+    command: ["python", "/qa/demo_mock_server.py"]
+    environment:
+      MOCK_API_HOST: "0.0.0.0"
+      MOCK_API_PORT: "8080"
+      DEMO_RUN_NOW: "${DEMO_RUN_NOW:-}"
+    volumes:
+      - ../tests/qa:/qa:ro
+    ports:
+      - "${QA_MOCK_PORT:-18080}:8080"
+    restart: unless-stopped
+
+  webui:
+    profiles: ["demo", "pbs-e2e"]
+    build: *webui-build
+    container_name: pbs-monitor-qa-webui
+    ports:
+      - "${QA_WEBUI_PORT:-5113}:5111"
+    environment:
+      <<: *qa-env
+      API_KEY: "${API_KEY:-demo-api-key}"
+      PBS_HOMELAB_TOKEN: "${PBS_HOMELAB_TOKEN:-demo-pbs-token}"
+      WEBUI_PORT: "5111"
+      WEBUI_HOST: "0.0.0.0"
+      WEBUI_READ_ONLY: "${WEBUI_READ_ONLY:-}"
+      WEBUI_PASSWORD: "${WEBUI_PASSWORD:-}"
+      WEBUI_SECRET_KEY: "${WEBUI_SECRET_KEY:-}"
+      FLASK_DEBUG: "${FLASK_DEBUG:-}"
+    volumes:
+      - qa-demo-data:/app/data
+    depends_on:
+      seeder:
+        condition: service_completed_successfully
+        required: false
+      mock-api:
+        condition: service_started
+        required: false
+      pbs-test:
+        condition: service_healthy
+        required: false
+    restart: unless-stopped
+
+  alerting:
+    profiles: ["demo", "pbs-e2e"]
+    build: *alerting-build
+    container_name: pbs-monitor-qa-alerting
+    environment:
+      <<: *qa-env
+      API_KEY: "${API_KEY:-demo-api-key}"
+      PBS_HOMELAB_TOKEN: "${PBS_HOMELAB_TOKEN:-demo-pbs-token}"
+    volumes:
+      - qa-demo-data:/app/data
+    depends_on:
+      seeder:
+        condition: service_completed_successfully
+        required: false
+      mock-api:
+        condition: service_started
+        required: false
+      pbs-test:
+        condition: service_healthy
+        required: false
+    restart: unless-stopped
+
+  # ─── Live profile: isolated data mount + real .env ─────────────────
+  webui-live:
+    profiles: ["live"]
+    build: *webui-build
+    container_name: pbs-monitor-qa-webui-live
+    ports:
+      - "${QA_WEBUI_PORT:-5113}:5111"
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      <<: *qa-env
+      WEBUI_PORT: "5111"
+      WEBUI_HOST: "0.0.0.0"
+      WEBUI_READ_ONLY: "${WEBUI_READ_ONLY:-1}"
+    volumes:
+      - "${QA_LIVE_DATA_DIR:-qa-live-data}:/app/data"
+    extra_hosts:
+      # Allow `host.docker.internal` in `live` profile to reach a PBS
+      # instance running on the developer's host / LAN.
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  alerting-live:
+    profiles: ["live"]
+    build: *alerting-build
+    container_name: pbs-monitor-qa-alerting-live
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      <<: *qa-env
+    volumes:
+      - "${QA_LIVE_DATA_DIR:-qa-live-data}:/app/data"
+    extra_hosts:
+      # Allow `host.docker.internal` in `live` profile to reach a PBS
+      # instance running on the developer's host / LAN.
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  # ─── pbs-e2e profile: real PBS container ──────────────────────────
+  pbs-test:
+    profiles: ["pbs-e2e"]
+    build:
+      context: ../tests/e2e/pbs
+      dockerfile: Dockerfile.pbs
+    container_name: pbs-monitor-qa-pbs
+    tmpfs:
+      - /var/lib/pbs-test-store:size=512m
+    restart: unless-stopped
+
+volumes:
+  qa-demo-data:
+  qa-live-data:

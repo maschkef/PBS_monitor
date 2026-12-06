@@ -2,27 +2,34 @@
 
 > **[Deutsche Version](README_DE.md)**
 
-Monitoring tools for [remote-backups.com](https://remote-backups.com) datastores. Primarily built and tested against Proxmox Backup Server (PBS) datastores. The Web UI also displays rsync, SFTP, and ZFS-recv backup data when available; the alerting script is PBS-only.
+Monitoring tools for [remote-backups.com](https://remote-backups.com) cloud datastores and local/self-hosted Proxmox Backup Server (PBS) instances — usable side-by-side or standalone. The Web UI also displays rsync, SFTP, and ZFS-recv backup data for remote-backups.com datastores when available; automated alerting evaluates PBS datastores across both cloud and local sources.
 
 Two independent tools:
 
-1. **Web UI** — Dark-theme dashboard for ad-hoc status checks across all datastores
-2. **Alerting** — Automated monitoring with push notifications via [ntfy](https://ntfy.sh)
+1. **Web UI** — Dark/Light dashboard for ad-hoc status checks, backup browsing, and usage charts across all configured sources
+2. **Alerting** — Automated monitoring with push notifications via [ntfy](https://ntfy.sh) and optional heartbeat pings
 
 The Web UI can surface the same alert conditions visually, but the alerting
-script remains fully standalone and is intended to run independently via cron
-or a similar scheduler.
+script remains fully standalone and is intended to run independently via cron,
+systemd, or Docker.
 
 **Integration**: When both tools are active, the Web UI can be used to configure
-the alerting system (schedules, thresholds, ignored groups, ntfy settings) through
+the alerting system (sources, schedules, thresholds, ignored groups, ntfy settings) through
 a web interface instead of manually editing configuration files.
 
-Both use the [Monitoring API](https://api.remote-backups.com/reference#tag/monitoring-datastores) from remote-backups.com.
+Both use the [Monitoring API](https://api.remote-backups.com/reference#tag/monitoring-datastores) from remote-backups.com and/or the native Proxmox Backup Server API.
 
-![Python](https://img.shields.io/badge/python-3.9+-green)
+![Python](https://img.shields.io/badge/python-3.11+-green)
 ![Docker](https://img.shields.io/badge/docker-available-blue)
 
-![Dashboard overview](screenshots/02_overview.jpg)
+![Dashboard overview](screenshots/02_overview-dark.png)
+
+<details>
+<summary>☀️ Light Mode preview</summary>
+
+![Dashboard overview (Light Mode)](screenshots/03_overview-light.png)
+
+</details>
 
 > [!TIP]  
 > **🐳 Docker deployment:** Docker support is available and has been tested on my system.
@@ -58,8 +65,9 @@ Both use the [Monitoring API](https://api.remote-backups.com/reference#tag/monit
 - Python 3.11+
 
 **General:**
-- A remote-backups.com account with at least one datastore
-- A Monitoring API token (generate at [Dashboard → Settings → Security](https://dashboard.remote-backups.com/settings/security))
+- At least one datastore source:
+  - A [remote-backups.com](https://remote-backups.com) account with a Monitoring API token (generate at [Dashboard → Settings → Security](https://dashboard.remote-backups.com/settings/security)), **and/or**
+  - A local Proxmox Backup Server with an API token (`Datastore.Audit` + `Sys.Audit`)
 
 ## Setup
 
@@ -99,7 +107,16 @@ Then add the token to `.env` (format `USER@REALM!TOKENID:SECRET`, generated in t
 PBS_HOME_TOKEN=root@pam!monitor:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 ```
 
-Restart the alerting daemon / web UI after editing `.env`. For self-signed TLS certificates, pin the SHA-256 fingerprint via the `fingerprint` field — see [docs/pbs_source.md](docs/pbs_source.md) for full details. The web UI's **Settings → Sources** tab offers the same configuration visually without hand-editing JSON.
+Restart the alerting daemon / web UI after editing `.env`. For self-signed TLS certificates, pin the SHA-256 fingerprint via the `fingerprint` field — see [docs/pbs_source.md](docs/pbs_source.md) for full details. The web UI's **Settings → Sources** tab offers the same configuration visually without hand-editing JSON, shows whether each referenced environment variable is set (`✓ API_KEY set` / `✓ PBS_HOMELAB_TOKEN set`), and includes a 4-step live connection test (**Settings**, **API reachable**, **Credentials & permissions**, **Datastore discovery**):
+
+![Sources settings](screenshots/15_settings-sources.png)
+
+<details>
+<summary>🎬 Watch live source connection test</summary>
+
+![Source connection test demo](screenshots/demos/sources_connection_test.gif)
+
+</details>
 
 ---
 
@@ -121,32 +138,65 @@ Open the dashboard: [http://127.0.0.1:5111](http://127.0.0.1:5111)
 <details>
 <summary><strong>Features</strong></summary>
 
+- **Multi-source dashboard** — displays `remote-backups.com` cloud datastores (cloud icon badge) and local PBS instances (server icon badge) in one unified view, with per-source error isolation
 - **Storage gauge** with color coding (green < 80% < yellow < 90% < red)
 - **GC & verification status** as badges with timestamps (last run, next scheduled)
 - **Retention policy** — overview of prune configuration (keep last/hourly/daily/weekly/monthly/yearly)
 - **Autoscaling configuration** — thresholds and mode
 - **Light / Dark Mode** — automatically adapts to your system theme, with a manual toggle (🌓) available in the header
 - **Immutable backup & replication status**
-- **Backup browser** — explore PBS namespaces, backup groups, individual snapshots, and other protocols (rsync, sftp, zfs-recv) directly in the UI; each snapshot shows its verification status (verified / verify failed / unverified)
+- **Backup browser** — explore PBS namespaces, backup groups, individual snapshots, and other protocols (rsync, sftp, zfs-recv) directly in the UI; each snapshot shows its size, file count, and verification status (`✓ verified` / verify failed / unverified)
 
   <details>
-  <summary>Show screenshots</summary>
+  <summary>Show screenshot & demo</summary>
 
-  ![Backup browser](screenshots/05_backups-browser.jpg)
-  ![Backup browser details](screenshots/06_backups-browser-details.jpg)
+  ![Backup browser](screenshots/05_backup-browser.png)
+  ![Backup browser and status feed demo](screenshots/demos/backup_browser_and_status.gif)
 
   </details>
 
-- **Alerting configuration** — when the alerting component is active, the Web UI provides a complete interface to configure all alerting settings: schedules, thresholds, ignored groups, ntfy settings, quiet hours, notification priorities, and more
+- **Alerting configuration** — when the alerting component is active, the Web UI provides a complete interface to configure all alerting settings: sources, schedules, thresholds, ignored groups, ntfy settings, quiet hours, notification priorities, and more
 - **Editable group schedules** — learned schedules can be reviewed, edited, and locked from the Web UI; interval schedules support an optional anchor start time (e.g. `06:00` → backups expected at 06:00, 08:00, 10:00 …)
 - **Next backup indicator** — each backup group in the alerting panel shows the calculated next expected backup time based on the active schedule
 - **Ignored groups** — mute alerts for specific backup groups directly via the web interface; ignored groups are shown in a collapsible list and can be re-activated (Unignore) at any time
-- **Usage history chart** — per-datastore line chart with a left % axis and a right SI-byte axis, polylines for used %, used bytes and total bytes (reference line), interactive tooltip with vertical crosshair snapped to the nearest sample, and a range selector (7d / 30d / 90d / 365d / all). **Drag inside the chart** to zoom into a custom time window (shown in the meta line with a reset button); **click a legend entry** to toggle individual series on or off (used %, data points, used bytes, total bytes, warn/crit thresholds — data points hidden by default). The alerting daemon persists tiered samples to state (raw → hourly → 6-hourly → daily via median aggregation) so history grows well beyond the API's live window; retention and sampling are configurable in the **Usage History** settings tab
-- **Rescale history** — timeline of autoscaling events and manual resizes with configurable range (7d / 14d / 30d / 90d / 365d / all, default 30d); the alerting daemon merges new events into local state so the on-chart history grows beyond the API's ~30-day window
+- **Usage history chart & PBS RRD backfill** — per-datastore line chart with a left % axis and a right SI-byte axis, polylines for used %, used bytes and total bytes (reference line), interactive tooltip with vertical crosshair snapped to the nearest sample, and a range selector (7d / 30d / 90d / 365d / all). **Drag inside the chart** to zoom into a custom time window (shown in the meta line with a reset button); **click a legend entry** to toggle individual series on or off (used %, data points, used bytes, total bytes, backfill, warn/crit thresholds — data points hidden by default). The alerting daemon persists tiered samples to state (raw → hourly → 6-hourly → daily via median aggregation) so history grows well beyond the API's live window; for local PBS sources, the first monitor run (or the **Reimport history** button in the chart header) also backfills historical usage from PBS's native RRD data (`day`/`month`/`year`/`decade`), shown as dashed `Backfill (PBS RRD)` segments alongside solid polled samples. Retention and sampling are configurable in the **Usage History** settings tab
+
+  <details>
+  <summary>Show screenshot & interactive zoom demo</summary>
+
+  ![Usage history chart](screenshots/06_usage-history-chart.png)
+  ![Usage history zoom demo](screenshots/demos/usage_history_zoom.gif)
+
+  </details>
+
+- **Rescale history** — timeline of autoscaling events and manual resizes with configurable range (7d / 14d / 30d / 90d / 365d / all, default 30d); the alerting daemon merges new events into local state so on-chart markers persist beyond the API's ~30-day window
 - **Notification log** — persistent history of all sent alerts (and test notifications); view, clear, or delete individual rows via the **📋 Log** button in the header
+
+  <details>
+  <summary>Show screenshot</summary>
+
+  ![Notification log](screenshots/07_notification-log.png)
+
+  </details>
+
 - **About tab** — shows current running version and environment (Docker/Native), with a manual GitHub release update check
-- **Visual alerting** — current alert conditions and learned backup windows directly in the dashboard
-- **Platform status integration** — footer links to remote-backups.com and the public status page; a header **Status Feed** entry opens a modal with the latest incidents and maintenances from `status.remote-backups.com` (ongoing/resolved tabs, incident/maintenance badges, affected-host chips, an "only my hosts" filter driven by the configured host overrides). A dismissable banner appears above the dashboard when the aggregate platform state is not operational or when a configured host is caught in an open incident
+
+  <details>
+  <summary>Show screenshot</summary>
+
+  ![About tab](screenshots/17_settings-about.png)
+
+  </details>
+
+- **Visual alerting** — current alert conditions, acknowledgement controls, and learned backup windows directly in the dashboard
+- **Platform status integration** — footer links to remote-backups.com and the public status page; the footer **Status Feed** link (or clicking the amber incident banner above the dashboard) opens a modal with the latest incidents and maintenances from `status.remote-backups.com` (aggregate status pill, ongoing/resolved and incident/maintenance badges, affected-host chips, and an **Only my hosts** filter driven by the configured host overrides). An amber banner appears above the dashboard when the aggregate platform state is not operational or when a configured host is caught in an open incident
+
+  <details>
+  <summary>Show screenshot</summary>
+
+  ![Status feed modal](screenshots/08_status-feed.png)
+
+  </details>
 - **Platform stats** — total storage, backup count and traffic across the platform
 - **Two-tier refresh** — the **⟳ Refresh** button performs a full reload (all data including rescale-log, backup inventory, and platform stats); the **Auto-Refresh** timer runs a lightweight update that only fetches frequently-changing data (storage metrics, GC/verification timestamps, replication sync times, alerting state). This reduces API calls during auto-refresh from ~22+ to ~4 for a typical three-datastore account. Hover over each button or control for a tooltip describing what is and isn't refreshed.
 - **Auto-Refresh** toggle with configurable intervals from 5 to 30 minutes, defaulting to 10 minutes
@@ -168,7 +218,7 @@ WEBUI_SECRET_KEY=
 
 When `WEBUI_PASSWORD` is set, the dashboard redirects unauthenticated visitors to a login page. Leave it empty if authentication is handled at the network edge (e.g. Traefik + OAuth2 proxy).
 
-![Login page](screenshots/01_login.jpg)
+![Login page](screenshots/01_login.png)
 
 </details>
 
@@ -218,7 +268,9 @@ A monitoring script that periodically checks datastore health and sends push not
 This script is intentionally independent of the Web UI so it can run on its own
 on a server via cron.
 
-![Alerting overview](screenshots/03_alerting.jpg)
+![Alerting overview](screenshots/04_alerting-panel.png)
+
+*Visual Alerting panel showing active and acknowledged alerts, learned/locked group schedules, ignored groups, and the local PBS datastore card below.*
 
 ### Setup
 
@@ -240,6 +292,8 @@ python -m alerting.monitor --daemon 1800
 <details>
 <summary><strong>Features</strong></summary>
 
+- **Multi-source monitoring & PBS RRD backfill** — checks both `remote-backups.com` cloud datastores and local Proxmox Backup Server instances; imports native PBS RRD history on the first cycle so charts start populated
+- **Alert acknowledgement** — silence known active alerts directly in the Visual Alerting panel with an expiry or until-resolved condition and optional note (`Acknowledge` / `Unacknowledge`); acknowledged alerts remain visible with an `Acknowledged (expires in ...)` badge and are excluded from external heartbeat-fail pings
 - **Storage monitoring** — warning at 80%, critical at 90%
 - **GC monitoring** — alert on failure or when overdue (> 36h)
 - **Verification monitoring** — alert on failure or overdue (> 14 days)
@@ -261,7 +315,7 @@ python -m alerting.monitor --daemon 1800
 - **Persistent state** — versioned per-group snapshot history retained across runs
 - **Notification history log** — every dispatched alert (including test notifications sent from the Web UI) is appended to `notification_log.json`; viewable and clearable from the Web UI 📋 Log panel
 
-![Alerting details](screenshots/04_alerting-details.jpg)
+![Alerting workflow demo](screenshots/demos/alerting_workflow.gif)
 
 </details>
 
@@ -282,13 +336,23 @@ If you're running the Web UI tool (see above), you can configure all alerting se
 
 5. Set alert priorities under **Notifications → Alert Priorities**: the **Warning** and **Critical** tier selectors set the default priority for each severity level. Expand **Per-Alert Priority Overrides** to set an individual priority for specific alert types (e.g. make "All Backups Gone" always urgent, silence "GC Never Ran", or set a type to `ignore` to suppress it completely). The same 1–5 scale applies to **Quiet Hours → Minimum priority to send**.
 
-   ![Notifications & Alert Priorities](screenshots/07_settings-notifications.jpg)
+   ![Notifications & Alert Priorities](screenshots/09_settings-notifications.png)
 
-6. Adjust other settings as needed (thresholds, quiet hours, schedule learning, daemon interval, etc.)
+6. Adjust other settings as needed (thresholds, quiet hours, schedule learning, usage history, status feed, sources, daemon interval, etc.)
 
-   ![Threshold settings](screenshots/08_settings-thresholds.jpg)
-   ![Quiet hours](screenshots/09_settings-quiet-hours.jpg)
-   ![Schedule learning](screenshots/10_settings-schedule-learning.jpg)
+   ![Threshold settings](screenshots/10_settings-thresholds.png)
+   ![Quiet hours](screenshots/11_settings-quiet-hours.png)
+   ![Schedule learning](screenshots/12_settings-schedule-learning.png)
+
+   <details>
+   <summary>More settings tabs (Usage History, Status Feed, Sources, About)</summary>
+
+   ![Usage history settings](screenshots/13_settings-history.png)
+   ![Status feed settings](screenshots/14_settings-status-feed.png)
+   ![Sources settings](screenshots/15_settings-sources.png)
+   ![About settings](screenshots/17_settings-about.png)
+
+   </details>
 
 7. Save settings
 
@@ -313,8 +377,8 @@ Alternatively, edit `alerting/config.json` directly. See the **Configuration Fil
 */30 * * * * cd /path/to/PBS_monitor && /path/to/PBS_monitor/.venv/bin/python -m alerting.monitor >> /var/log/pbs-monitor.log 2>&1
 ```
 
-![Cron settings (no Docker)](screenshots/11_settings-cron-no-docker.jpg)
-![Cron settings (Docker)](screenshots/12_settings-cron-docker.jpg)
+![Cron settings (no Docker)](screenshots/16_settings-cron-no-docker.png)
+![Cron settings (Docker)](screenshots/16_settings-cron-docker.png)
 
 **Systemd Service (Alternative for background mode)**
 
@@ -418,6 +482,13 @@ When using manual configuration (Option 2 above), the file `alerting/config.json
     "rescale_history_max_entries": 1000
   },
 
+  "_comment_pbs_backfill": "One-shot import of a PBS datastore's native RRD history on first successful poll (and whenever the 'Reimport history' button is pressed in the Web UI). Fills the usage-history chart with past samples so new PBS sources don't start empty.",
+  "pbs_backfill": {
+    "enabled": true,
+    "timeframes": ["day", "month", "year", "decade"],
+    "cf": "AVERAGE"
+  },
+
   "_comment_status_feed": "Enrich backup-/API-related alerts with context from the remote-backups.com status page. When a backup-related alert fires, the daemon fetches the status feed (cached in-process) and appends any currently-open or recently-overlapping incidents affecting the configured host. 'url' points at the JSON feed. 'cache_minutes' limits how often the feed is re-fetched. 'lookback_minutes' controls how far back from the alert time an incident is still considered 'possibly related'. 'default_host' is the global fallback host used for matching (e.g. 'dus1-1.pbs-host.de'); per-datastore / per-namespace overrides live in 'host_overrides'.",
   "status_feed": {
     "enabled": true,
@@ -428,7 +499,10 @@ When using manual configuration (Option 2 above), the file `alerting/config.json
   },
 
   "_comment_host_overrides": "Per-datastore (and optionally per-namespace) overrides for the host used when matching alerts against the status feed. Each entry: {datastore_id, namespace, host}. An empty namespace applies to the whole datastore. Resolution picks the most specific match: (datastore_id, namespace) > (datastore_id, '') > status_feed.default_host.",
-  "host_overrides": []
+  "host_overrides": [],
+
+  "_comment_sources": "Optional list of datastore sources (cloud + local PBS). Leave empty [] to use the top-level api_base as a single implicit remote_backups source.",
+  "sources": []
 }
 ```
 
@@ -475,18 +549,22 @@ Supported manual schedule types are `daily`, `weekly`, and `interval`.
 | `storage_history.daily_retention_days` | Retention for the daily tier. `null` (default) keeps daily medians forever; otherwise a positive integer in days |
 | `storage_history.min_sample_interval_seconds` | Minimum spacing between raw samples; dedup for rapid daemon reruns (default: `300`, minimum `60`) |
 | `storage_history.rescale_history_max_entries` | Max number of plan-rescale events retained per datastore (shown as markers on the usage-history chart, default: `1000`). All `storage_history.*` keys are configurable via the Web UI **Usage History** settings tab |
+| `pbs_backfill.enabled` | Enable one-shot import of native PBS RRD usage history on first successful poll or via **Reimport history** in the Web UI (default: `true`) |
+| `pbs_backfill.timeframes` | PBS RRD timeframes to fetch (`["day", "month", "year", "decade"]` by default; valid: `hour`, `day`, `week`, `month`, `year`, `decade`) |
+| `pbs_backfill.cf` | PBS RRD consolidation function (`AVERAGE` or `MAX`, default: `AVERAGE`) |
 | `status_feed.enabled` | Enable enrichment of alerts with context from the remote-backups.com status feed (default: `true`). When disabled, no fetches are made and alerts are sent as-is |
 | `status_feed.url` | URL of the JSON status feed (default: `https://status.remote-backups.com/index.json`). Must be an `http://` or `https://` URL, max 2048 chars |
 | `status_feed.cache_minutes` | How long a successful feed fetch is cached in-process before being refreshed. Range `1`–`1440`, default: `10` |
 | `status_feed.lookback_minutes` | How far back (from the alert time) a resolved incident may still be considered "possibly related" and attached to an alert. Range `5`–`10080`, default: `120` |
 | `status_feed.default_host` | Global fallback host used for status-feed matching (e.g. `dus1-1.pbs-host.de`). Empty means no match unless `host_overrides` resolves one. Max 253 chars |
 | `host_overrides` | List of `{datastore_id, namespace, host}` entries overriding the host used for status-feed matching. Empty `namespace` applies to the whole datastore; the most specific match wins. Entries must be unique per `(datastore_id, namespace)` pair. Configurable via the Web UI **Status Feed** settings tab |
+| `sources` | Optional list of datastore sources (`type: "remote_backups"` or `"pbs"`). Leave empty `[]` to use the top-level `api_base` as an implicit cloud source. Configurable via **Settings → Sources** — see [docs/pbs_source.md](docs/pbs_source.md) |
 
 The following can also be set as environment variables (in `.env` or the shell):
 
 | Environment Variable | Description |
 |---------------------|-------------|
-| `API_KEY` | Monitoring API token for remote-backups.com. Required by both tools. |
+| `API_KEY` | Monitoring API token for `remote-backups.com` cloud sources (required when monitoring cloud datastores; local PBS sources use their configured `token_env`, e.g., `PBS_HOME_TOKEN`). |
 | `ALERTING_DATA_DIR` | Override the directory where `config.json`, `state.json`, and `group_rules.json` are stored. Defaults to the `alerting/` script directory. Can be set in `.env` or the shell. Set automatically in Docker containers (`/app/data`). |
 | `NTFY_TOKEN` | Override the `ntfy_token` stored in `config.json`. Prefer this over storing the token on disk (e.g. `NTFY_TOKEN=tk_yoursecrettoken`). |
 
@@ -564,41 +642,49 @@ The alerting script now persists backup-browser inventory per namespace and grou
 
 ```
 PBS_monitor/
-├── .env.example                    # API key template
+├── .dockerignore                   # Docker build exclusions
+├── .env.example                    # Environment variable template
 ├── .gitignore
-├── docker-compose.yml               # Docker Compose deployment
+├── docker-compose.yml              # Docker Compose deployment
+├── pyproject.toml                  # Ruff & pytest configuration
+├── VERSION                         # Current release version
 ├── LICENSE
 ├── README.md                       # English documentation
 ├── README_DE.md                    # German documentation
 ├── .github/
 │   └── workflows/
-│       ├── ci.yml                  # CI: lint, tests, Docker smoke-test
+│       ├── ci.yml                  # CI: lint, tests, Docker build, Trivy, smoke-test
 │       └── docker-publish.yml      # CI/CD: build and publish Docker images
-├── docker/                         # Docker deployment files
+├── docker/                         # Docker deployment & QA compose files
+│   ├── docker-compose.qa.yml       # QA Compose (demo / live / pbs-e2e profiles)
+│   ├── entrypoint.sh               # Non-root container entrypoint
 │   ├── quick-deploy.sh             # One-command deployment script
 │   ├── alerting/
 │   │   └── Dockerfile
 │   └── webui/
 │       └── Dockerfile
-├── docs/                           # Technical module documentation
+├── docs/                           # Technical module & workflow documentation
 │   ├── architecture.md
 │   ├── alerting_monitor.md
 │   ├── alerting_normalization.md
 │   ├── alerting_notification.md
 │   ├── alerting_schedule.md
+│   ├── pbs_source.md
+│   ├── release_process.md
 │   ├── webui_alerting_ui.md
 │   ├── webui_app.md
 │   └── webui_utils.md
-├── screenshots/                    # UI screenshots used in this README
-├── tests/                          # Automated test suite
+├── screenshots/                    # UI screenshots & animated demo GIFs
+│   └── demos/                      # Workflow GIFs embedded in this README
+├── tests/                          # Automated unit, UI-E2E & live suites
 │   ├── conftest.py
-│   ├── test_auth.py
-│   ├── test_config_save.py
-│   ├── test_csrf.py
-│   ├── test_input_validation.py
-│   ├── test_secret_redaction.py
-│   ├── test_security_headers.py
-│   └── requirements.txt
+│   ├── test_*.py                   # Unit & integration test suites
+│   ├── ui/                         # Playwright UI/E2E suite (`pytest -m ui`)
+│   ├── live/                       # Read-only live smoke suite (`pytest -m live`)
+│   ├── qa/                         # Demo mock server, seeder & media capture
+│   ├── e2e/pbs/                    # Ephemeral PBS container fixture
+│   ├── requirements.txt
+│   └── requirements-ui.txt         # Optional Playwright dependency for UI/media QA
 ├── webui/                          # Tool 1: Web Dashboard
 │   ├── app.py                      # Flask server (routes, session handling)
 │   ├── alerting_ui.py              # Alerting-related UI routes and helpers
@@ -606,8 +692,9 @@ PBS_monitor/
 │   ├── validators.py               # Input validation and SSRF protection
 │   ├── requirements.txt
 │   ├── static/
-│   │   └── js/
-│   │       └── dashboard.js        # Dashboard JavaScript
+│   │   ├── css/source-badges.css   # Cloud / local source badge styles
+│   │   ├── favicon.png
+│   │   └── js/dashboard.js         # Dashboard JavaScript
 │   └── templates/
 │       ├── index.html              # Single-page dashboard
 │       └── login.html              # Login page (used when WEBUI_PASSWORD is set)
@@ -616,6 +703,14 @@ PBS_monitor/
     ├── normalization.py            # Data normalisation helpers
     ├── notification.py             # ntfy notification dispatch
     ├── schedule.py                 # Schedule learning and missed-backup detection
+    ├── status_feed.py              # remote-backups.com status feed enrichment
+    ├── sources/                    # Source adapters (remote_backups & local PBS)
+    │   ├── base.py
+    │   ├── pbs.py                  # Local PBS REST API adapter
+    │   ├── pbs_calendar.py         # PBS schedule expression parser
+    │   ├── pbs_rrd.py              # PBS RRD usage history backfill
+    │   ├── registry.py             # Source config & adapter builder
+    │   └── remote_backups.py       # remote-backups.com Monitoring API adapter
     ├── requirements.txt
     ├── config.json.example         # Alerting configuration template
     ├── config.json                 # Local config (gitignored)

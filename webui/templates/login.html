@@ -19,6 +19,7 @@
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
     :root {
+      color-scheme: dark;
       --bg:           #1a1a2e;
       --surface:      #16213e;
       --border:       #2a2a4a;
@@ -32,7 +33,12 @@
       --input-bg:     #0f1929;
     }
 
+    :root.theme-dark {
+      color-scheme: dark;
+    }
+
     :root.theme-light {
+      color-scheme: light;
       --bg:           #f4f4f8;
       --surface:      #ffffff;
       --border:       #d1d1db;
@@ -48,6 +54,7 @@
 
     @media (prefers-color-scheme: light) {
       :root:not(.theme-dark) {
+        color-scheme: light;
         --bg:           #f4f4f8;
         --surface:      #ffffff;
         --border:       #d1d1db;
