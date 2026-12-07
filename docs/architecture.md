@@ -53,10 +53,20 @@ Every datastore dict carries `source_type` (`"remote_backups"` or `"pbs"`) and `
 
 **Error isolation.** The monitor loop and the WebUI routes catch `requests.RequestException`, `RuntimeError`, and `SourceConnectionError` per source — a single misbehaving adapter degrades its own entries only; the remaining sources keep working.
 
+### 4. Push Sync Links (`/alerting/sync_links.py`)
+Two-tier setups where a local PBS pushes to a `remote-backups.com` cloud datastore are modelled declaratively via `config.sync_links[]`. Each entry pins a source + target datastore pair, a push schedule (timezone-aware via `ZoneInfo`), an optional group filter and namespace-mapping, and an optional reference to a real PBS `/config/sync` job.
+
+The monitor loop (`run_check()`) therefore runs in **two passes**:
+
+1. Pass 1 polls every source, builds the inventory, and runs the per-datastore storage/GC/verification/host-offline/snapshot-loss checks — but defers the schedule-based missed-backup evaluation.
+2. Pass 2 calls `collect_managed_target_groups()` to enumerate the target-side groups covered by any enabled link, replays the missed-backup evaluation for the *remaining* groups only, and then calls `evaluate_sync_links()` to add per-group `Push Sync Missed` / `Push Group Missing` / `Push Sync Failed` alerts.
+
+`alerting/sync_links.py` is pure computation — no I/O, no HTTP. Both the daemon and the WebUI's `/api/datastores*` / `/api/alerting/test/dry-run` routes share the same 2-pass pipeline so the dashboard, dry-run, and daemon produce identical results. See [sync_links.md](sync_links.md) for the full model and alert catalogue.
+
 ## Data Flow & File Persistence
 The application uses the local file system (via atomic tmp-file writes) as the shared database between the daemon and the UI:
-1. **`config.json`**: Holds thresholds, ntfy settings, heartbeat URLs (success + fail), daemon interval, quiet hours, schedule-learning settings, ignored groups, and notification priorities (global warning/critical tiers plus optional per-alert-type overrides). Editable via UI, consumed by daemon.
-2. **`state.json`**: Holds the cached API inventory, snapshot history rings, and generated ML schedules. Written by the daemon, read by the UI.
+1. **`config.json`**: Holds thresholds, ntfy settings, heartbeat URLs (success + fail), daemon interval, quiet hours, schedule-learning settings, ignored groups, sources, push-sync links (`sync_links`), and notification priorities (global warning/critical tiers plus optional per-alert-type overrides). Editable via UI, consumed by daemon.
+2. **`state.json`**: Holds the cached API inventory, snapshot history rings, generated ML schedules, and per-push-link live state (`state["sync_links"]`). Written by the daemon, read by the UI.
 3. **`group_rules.json`**: Holds manually overriden ("locked") schedules. Editable via UI, consumed by daemon.
 4. **`notification_log.json`**: A rolling log of the last 500 dispatched push notifications.
 

@@ -250,11 +250,82 @@ def load_visual_group_rules() -> tuple:
     return _alerting_ui.load_visual_group_rules()
 
 
-def build_visual_alerting(detail, alerting_config, alerting_state, group_rules, rules_source, *, adapter=None, fetch_inventory=True):
+def build_visual_alerting(
+    detail, alerting_config, alerting_state, group_rules, rules_source,
+    *, adapter=None, fetch_inventory=True,
+    evaluate_schedules=True, managed_target_groups=None,
+):
     return _alerting_ui.build_visual_alerting(
         detail, alerting_config, alerting_state, group_rules, rules_source,
         ALERTING_STATE_PATH, adapter=adapter, fetch_inventory=fetch_inventory,
+        evaluate_schedules=evaluate_schedules,
+        managed_target_groups=managed_target_groups,
     )
+
+
+def evaluate_visual_sync_links(datastores, alerting_config, alerting_state, fetched_datastore_ids):
+    return _alerting_ui.evaluate_visual_sync_links(
+        datastores, alerting_config, alerting_state, fetched_datastore_ids,
+    )
+
+
+def finalize_deferred_schedule_eval(detail, alerting_payload, alerting_config, alerting_state, managed_target_groups):
+    return _alerting_ui.finalize_deferred_schedule_eval(
+        detail, alerting_payload, alerting_config, alerting_state, managed_target_groups,
+    )
+
+
+def _collect_managed_target_groups(alerting_config, alerting_state):
+    from alerting.sync_links import collect_managed_target_groups
+    return collect_managed_target_groups(
+        alerting_config.get("sync_links") or [], alerting_state, alerting_config,
+    )
+
+
+def _finalize_pass2(
+    datastores: list,
+    detail_by_id: dict,
+    alerting_config: dict,
+    alerting_state: dict,
+    fetched_datastore_ids,
+) -> None:
+    """Phase 4 Pass 2: deferred schedule eval + push-sync-link evaluation.
+
+    Mutates *datastores* in place so each entry's ``alerting`` sub-dict reflects
+    the full alert set (storage/gc/verify + missed-backup + push-sync) and each
+    entry gains a ``sync_info`` block.  Also refreshes the top-level ``health``
+    and ``issues`` fields so the dashboard can trust them without reading the
+    alerting sub-dict.
+    """
+    managed = _collect_managed_target_groups(alerting_config, alerting_state)
+    for entry in datastores:
+        detail = detail_by_id.get(entry.get("id"))
+        if detail is None:
+            continue
+        finalize_deferred_schedule_eval(
+            detail, entry.get("alerting") or {}, alerting_config,
+            alerting_state, managed,
+        )
+    evaluate_visual_sync_links(
+        datastores, alerting_config, alerting_state, fetched_datastore_ids,
+    )
+    # Reconcile the top-level health/issues with the final alerting payload.
+    for entry in datastores:
+        alerting_payload = entry.get("alerting") or {}
+        alert_count = alerting_payload.get("alert_count") or 0
+        issues = entry.setdefault("issues", [])
+        # Drop any stale "N active alerts" line added during Pass 1 for routes
+        # that computed it before Pass 2 merged in the new alerts.
+        issues[:] = [i for i in issues if not i.endswith(" active alerts")
+                     and not i.endswith(" push-sync alert(s)")]
+        if alert_count:
+            issues.append(f"{alert_count} active alerts")
+        payload_health = alerting_payload.get("health")
+        current_health = entry.get("health") or "healthy"
+        if payload_health == "critical":
+            entry["health"] = "critical"
+        elif payload_health == "warning" and current_health != "critical":
+            entry["health"] = "warning"
 
 
 # ── Convenience aliases for normalizer functions used directly in routes ───────
@@ -616,8 +687,13 @@ def get_datastores_metrics():
         return jsonify({"error": f"API unreachable: {last_error}"}), 502
 
     enriched = []
+    detail_by_id: dict = {}
+    fetched_datastore_ids: set = set()
     for detail, _adapter, src_id, src_type in datastores_with_source:
         ds_id = detail.get("id", "")
+        if ds_id:
+            detail_by_id[ds_id] = detail
+            fetched_datastore_ids.add(ds_id)
 
         metrics = detail.get("metrics") or {}
         gc = detail.get("gc") or {}
@@ -662,9 +738,6 @@ def get_datastores_metrics():
             health = "critical"
         elif visual_alerting["health"] == "warning" and health != "critical":
             health = "warning"
-
-        if visual_alerting["alert_count"]:
-            issues.append(f"{visual_alerting['alert_count']} active alerts")
 
         enriched.append({
             "id": ds_id,
@@ -712,6 +785,10 @@ def get_datastores_metrics():
             },
         })
 
+    _finalize_pass2(
+        enriched, detail_by_id, alerting_config, alerting_state,
+        fetched_datastore_ids,
+    )
     return _datastores_response(enriched, source_errors)
 
 
@@ -749,8 +826,13 @@ def get_datastores():
         return jsonify({"error": f"API unreachable: {last_error}"}), 502
 
     enriched = []
+    detail_by_id: dict = {}
+    fetched_datastore_ids: set = set()
     for detail, adapter, src_id, src_type in datastores_with_source:
         ds_id = detail.get("id", "")
+        if ds_id:
+            detail_by_id[ds_id] = detail
+            fetched_datastore_ids.add(ds_id)
 
         local_ds_state = alerting_state.get("datastores", {}).get(ds_id, {})
 
@@ -810,14 +892,12 @@ def get_datastores():
             group_rules,
             rules_source,
             adapter=adapter,
+            evaluate_schedules=False,
         )
         if visual_alerting["health"] == "critical":
             health = "critical"
         elif visual_alerting["health"] == "warning" and health != "critical":
             health = "warning"
-
-        if visual_alerting["alert_count"]:
-            issues.append(f"{visual_alerting['alert_count']} active alerts")
 
         enriched.append({
             "id": ds_id,
@@ -890,6 +970,10 @@ def get_datastores():
             "rescale_history_source": rescale_history_source,
         })
 
+    _finalize_pass2(
+        enriched, detail_by_id, alerting_config, alerting_state,
+        fetched_datastore_ids,
+    )
     return _datastores_response(enriched, source_errors)
 
 
@@ -954,11 +1038,32 @@ def save_group_rule():
     group_rules["groups"][rule_key] = alert_monitor.normalize_group_rule(rule)
     alert_monitor.save_group_rules(group_rules)
     _audit("group_rule_save", rule_key=rule_key, locked=rule.get("locked"), schedule_kind=schedule_kind)
-    return jsonify({
+
+    managed_link_hint = None
+    try:
+        alerting_cfg_for_hint = load_visual_alerting_config()
+        alerting_state_for_hint, _ = load_visual_alerting_state()
+        managed = _collect_managed_target_groups(
+            alerting_cfg_for_hint or {}, alerting_state_for_hint or {},
+        )
+        group_key = alert_monitor.make_group_key(namespace, backup_type, backup_id)
+        if (datastore_id, group_key) in managed:
+            managed_link_hint = (
+                "This backup group is managed by a push-sync-link; "
+                "missed-backup schedule alerts for it are suppressed in favour "
+                "of the link's own push-sync alerts."
+            )
+    except (ValueError, OSError):
+        managed_link_hint = None
+
+    response = {
         "ok": True,
         "rule_key": rule_key,
         "rule": group_rules["groups"][rule_key],
-    })
+    }
+    if managed_link_hint:
+        response["hint"] = managed_link_hint
+    return jsonify(response)
 
 
 @app.route("/api/alerting/ignore-group", methods=["POST"])
@@ -1225,6 +1330,29 @@ def save_alerting_config():
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
 
+    validated_sync_links = None
+    if "sync_links" in payload:
+        try:
+            validated_sync_links = _validators._validate_sync_links_payload(
+                payload["sync_links"], alert_monitor.coerce_int,
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        # Preserve created_at from stored entries; stamp new entries with
+        # the current UTC time so historical baseline calculations work.
+        existing_created_at: dict[str, str] = {}
+        for entry in raw_config.get("sync_links") or []:
+            if isinstance(entry, dict) and entry.get("id") and entry.get("created_at"):
+                existing_created_at[entry["id"]] = entry["created_at"]
+
+        now_iso = datetime.now(UTC).isoformat()
+        for link in validated_sync_links:
+            if link.get("created_at"):
+                continue
+            prior = existing_created_at.get(link["id"])
+            link["created_at"] = prior if prior else now_iso
+
     for key in ("ntfy_url", "ntfy_topic", "heartbeat_url", "heartbeat_fail_url"):
         if key in payload:
             raw_config[key] = str(payload[key])
@@ -1371,11 +1499,130 @@ def save_alerting_config():
     if validated_sources is not None:
         raw_config["sources"] = validated_sources
 
+    if validated_sync_links is not None:
+        raw_config["sync_links"] = validated_sync_links
+
     _write_json_atomic(ALERTING_CONFIG_PATH, raw_config)
 
     changed_keys = [k for k in payload if k != "ntfy_token"]
     _audit("config_save", changed_keys=changed_keys)
     return jsonify({"ok": True})
+
+
+@app.route("/api/alerting/sources/<source_id>/pbs-sync-jobs")
+@require_auth
+@limiter.limit("30 per minute")
+def alerting_pbs_sync_jobs(source_id: str):
+    """List push-direction PBS sync jobs for a source (Import-from-PBS wizard).
+
+    Returns ``{"jobs": [...]}`` when the source exists and is of type ``pbs``,
+    pre-shaped to populate a new ``sync_links`` entry: ``source_datastore_id``
+    (``pbs:<source_id>:<store>``), ``source_namespace``, ``target_namespace``,
+    ``max_depth``, ``transfer_last``, ``group_filter``, ``remove_vanished``,
+    ``pbs_sync_job_id`` and the raw ``schedule`` string. The target datastore
+    and ``exclude_namespaces`` must still be supplied by the operator.
+
+    Graceful degradation: PBS 401/403/404 (token lacks permissions, old PBS)
+    yields an empty list rather than an error so the wizard reports "no push
+    jobs found" instead of blocking the user.
+    """
+    alerting_config, error_response = _load_visual_alerting_config_or_500()
+    if error_response is not None:
+        return error_response
+    adapters, _ = _build_adapters(alerting_config)
+    adapter = adapters.get(source_id)
+    if adapter is None:
+        return jsonify({"error": f"Unknown source {source_id!r}"}), 404
+    if not isinstance(adapter, PbsAdapter):
+        return jsonify({
+            "error": f"Source {source_id!r} is not a PBS source",
+        }), 400
+    try:
+        raw_jobs = adapter.fetch_sync_jobs()
+    except requests.HTTPError as e:
+        code = e.response.status_code if e.response is not None else 0
+        return jsonify({
+            "error": f"PBS /config/sync returned HTTP {code}",
+        }), 502
+    except (SourceConnectionError, requests.RequestException, RuntimeError) as e:
+        return jsonify({"error": f"PBS unreachable: {e}"}), 502
+
+    jobs_payload = []
+    for job in raw_jobs or []:
+        store = job.get("store") or ""
+        if not store:
+            continue
+        jobs_payload.append({
+            "id": job.get("id") or "",
+            "comment": job.get("comment") or "",
+            "schedule": job.get("schedule") or "",
+            "enabled": bool(job.get("enabled", True)),
+            "remove_vanished": bool(job.get("remove_vanished")),
+            "preview": {
+                "source_datastore_id": f"pbs:{source_id}:{store}",
+                "source_namespace": job.get("ns", "") or "",
+                "target_namespace": job.get("remote_ns", "") or "",
+                "max_depth": job.get("max_depth"),
+                "transfer_last": job.get("transfer_last"),
+                "group_filter": job.get("group_filter") or [],
+                "remove_vanished": bool(job.get("remove_vanished")),
+                "pbs_sync_job_id": job.get("id") or "",
+                "schedule_raw": job.get("schedule") or "",
+                "remote": job.get("remote") or "",
+                "remote_store": job.get("remote_store") or "",
+            },
+        })
+    return jsonify({"jobs": jobs_payload})
+
+
+@app.route("/api/alerting/sync-links/preview")
+@require_auth
+def alerting_sync_links_preview():
+    """Return push-sync-link states + alerts from persisted state (no fetch).
+
+    Lightweight companion to ``/api/alerting/test/dry-run``: the dry-run
+    endpoint polls every source to replay a full cycle, whereas preview only
+    replays the sync-link engine against ``alerting/state.json`` so the UI can
+    show the current link health without hitting any backup source.  All
+    datastores already recorded in the state file count as "polled" for the
+    purpose of the evaluation — unknown or vanished sides still fall through
+    to the engine's paused-source/paused-target statuses.
+    """
+    alerting_config, error_response = _load_visual_alerting_config_or_500()
+    if error_response is not None:
+        return error_response
+    alerting_state, _ = load_visual_alerting_state()
+
+    sync_links_cfg = alerting_config.get("sync_links") or []
+    known_ds_ids = set((alerting_state.get("datastores") or {}).keys())
+
+    from alerting.sync_links import evaluate_sync_links as _eval_sl
+    sync_alerts, sync_link_states = _eval_sl(
+        sync_links_cfg, alerting_state, alerting_config,
+        fetched_datastore_ids=known_ds_ids,
+    )
+
+    ack_map = (alerting_state or {}).get("acknowledged_alerts") or {}
+    links_payload = []
+    for link in sync_links_cfg:
+        link_id = link.get("id")
+        if not link_id:
+            continue
+        link_state = sync_link_states.get(link_id) or {}
+        summary = _alerting_ui._link_summary(link, link_state)
+        summary["groups"] = [
+            _alerting_ui._group_sync_entry(link, link_state, group_record)
+            for group_record in (link_state.get("groups") or {}).values()
+        ]
+        links_payload.append(summary)
+
+    alerts_payload = [
+        _alerting_ui._serialize_alert(alert, ack_map) for alert in sync_alerts
+    ]
+    return jsonify({
+        "links": links_payload,
+        "alerts": alerts_payload,
+    })
 
 
 @app.route("/api/alerting/test/dry-run", methods=["POST"])
@@ -1412,9 +1659,22 @@ def alerting_test_dry_run():
     ) or alert_monitor.MAX_CURRENT_SNAPSHOT_DETAILS)
 
     quiet = alert_monitor.is_quiet_hours(alerting_config)
-    results = []
+
+    def _simulate_dispatch(alert_title, alert_priority, alert_key):
+        """Match the daemon's suppression chain (quiet hours, cooldown)."""
+        if quiet and alert_priority < alerting_config["quiet_hours"].get("min_priority", 4):
+            return False, "quiet_hours"
+        if not alert_monitor.should_alert(alerting_config, alerting_state, alert_key):
+            return False, "cooldown"
+        return True, None
+
+    # ── Pass 1: fetch inventories and collect non-schedule alerts ────────
+    pass1_entries: list = []  # list of {detail, result_index, alerts, name}
+    fetched_datastore_ids: set = set()
     for detail, adapter in datastores_with_source:
         ds_id = detail.get("id", "")
+        if ds_id:
+            fetched_datastore_ids.add(ds_id)
 
         backup_inventory = None
         inventory_error = None
@@ -1431,18 +1691,66 @@ def alerting_test_dry_run():
             backup_inventory=backup_inventory,
             group_rules=group_rules,
             persist_group_rules=False,
+            evaluate_schedules=False,
+        )
+        pass1_entries.append({
+            "detail": detail,
+            "ds_id": ds_id,
+            "backup_status": backup_status,
+            "inventory_error": inventory_error,
+            "alerts": list(alerts),
+        })
+
+    # ── Pass 2: deferred schedule eval + sync-link engine ────────────────
+    managed = _collect_managed_target_groups(alerting_config, alerting_state)
+    tzinfo = alert_monitor.get_schedule_timezone(alerting_config)
+    for entry in pass1_entries:
+        detail = entry["detail"]
+        ds_state = (alerting_state.get("datastores") or {}).get(entry["ds_id"], {})
+        pending = ds_state.pop("_pending_schedule_eval", None)
+        if not pending:
+            continue
+        for group_key in pending.get("group_keys") or []:
+            if (entry["ds_id"], group_key) in managed:
+                continue
+            group_state = (ds_state.get("backup_groups") or {}).get(group_key)
+            if not isinstance(group_state, dict):
+                continue
+            effective_model = group_state.get("schedule_model")
+            if not isinstance(effective_model, dict):
+                continue
+            entry["alerts"].extend(alert_monitor.evaluate_missed_backup_alerts(
+                detail, group_state, effective_model, alerting_config, tzinfo,
+            ))
+
+    sync_alerts: list = []
+    if (alerting_config.get("sync_links") or []):
+        from alerting.sync_links import evaluate_sync_links as _eval_sl
+        sync_alerts, _states = _eval_sl(
+            alerting_config.get("sync_links") or [],
+            alerting_state, alerting_config,
+            fetched_datastore_ids=fetched_datastore_ids,
         )
 
+    # Route each push alert to its target datastore entry; fall back to a
+    # synthetic bucket if the target wasn't polled this run.
+    entries_by_id: dict = {e["ds_id"]: e for e in pass1_entries}
+    sync_bucket_alerts: list = []
+    for alert in sync_alerts:
+        ds_id = getattr(alert, "datastore_id", None)
+        target = entries_by_id.get(ds_id)
+        if target is None:
+            sync_bucket_alerts.append(alert)
+        else:
+            target["alerts"].append(alert)
+
+    results = []
+    for entry in pass1_entries:
         serialized = []
-        for alert in alerts:
-            would_send = True
-            suppressed_by = None
-            if quiet and alert.priority < alerting_config["quiet_hours"].get("min_priority", 4):
-                would_send = False
-                suppressed_by = "quiet_hours"
-            elif not alert_monitor.should_alert(alerting_config, alerting_state, alert.key):
-                would_send = False
-                suppressed_by = "cooldown"
+        for alert in entry["alerts"]:
+            would_send, suppressed_by = _simulate_dispatch(
+                alert.title, alert.priority, alert.key,
+            )
             serialized.append({
                 "title": alert.title,
                 "message": alert.message,
@@ -1451,11 +1759,31 @@ def alerting_test_dry_run():
                 "would_send": would_send,
                 "suppressed_by": suppressed_by,
             })
-
         results.append({
-            "datastore": detail.get("name", ds_id),
-            "backup_status": backup_status,
-            "inventory_error": inventory_error,
+            "datastore": entry["detail"].get("name", entry["ds_id"]),
+            "backup_status": entry["backup_status"],
+            "inventory_error": entry["inventory_error"],
+            "alerts": serialized,
+        })
+
+    if sync_bucket_alerts:
+        serialized = []
+        for alert in sync_bucket_alerts:
+            would_send, suppressed_by = _simulate_dispatch(
+                alert.title, alert.priority, alert.key,
+            )
+            serialized.append({
+                "title": alert.title,
+                "message": alert.message,
+                "priority": alert.priority,
+                "tags": alert.tags,
+                "would_send": would_send,
+                "suppressed_by": suppressed_by,
+            })
+        results.append({
+            "datastore": "<unpolled push target>",
+            "backup_status": "inventory unavailable",
+            "inventory_error": None,
             "alerts": serialized,
         })
 

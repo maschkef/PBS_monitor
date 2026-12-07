@@ -5,6 +5,7 @@ beyond the Python standard library.  Imported by schedule.py and monitor.py.
 """
 
 import json
+import re
 from datetime import UTC, datetime
 
 # ── Basic numeric / time converters ──────────────────────────────────────────
@@ -220,6 +221,214 @@ def purge_expired_ignored_groups(ignored_groups, now_utc=None):
     ]
 
 
+# ── Push sync-link normalization ─────────────────────────────────────────────
+
+_SYNC_LINK_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_SYNC_LINK_ID_MAX_LEN = 64
+_SYNC_LINK_SYNC_MODES = ("all", "latest")
+_SYNC_LINK_SCHEDULE_KINDS = ("daily", "weekly", "interval")
+_SYNC_LINK_GROUP_FILTER_PREFIXES = ("type:", "group:", "regex:")
+
+
+def _normalize_namespace(raw):
+    """Normalize a namespace string, stripping leading/trailing slashes."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip().strip("/")
+
+
+def _normalize_exclude_namespaces(raw):
+    """Normalize the exclude_namespaces list; drops malformed/empty entries."""
+    if not isinstance(raw, list):
+        return []
+    seen = set()
+    result = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        ns = item.strip().strip("/")
+        if not ns:
+            continue
+        if ns in seen:
+            continue
+        seen.add(ns)
+        result.append(ns)
+    return result
+
+
+def _normalize_group_filter(raw):
+    """Normalize a sync-link group_filter {include, exclude} dict."""
+    include = []
+    exclude = []
+    if isinstance(raw, dict):
+        for key, bucket in (("include", include), ("exclude", exclude)):
+            values = raw.get(key)
+            if not isinstance(values, list):
+                continue
+            seen = set()
+            for item in values:
+                if not isinstance(item, str):
+                    continue
+                item = item.strip()
+                if not item:
+                    continue
+                if not item.startswith(_SYNC_LINK_GROUP_FILTER_PREFIXES):
+                    continue
+                if item in seen:
+                    continue
+                seen.add(item)
+                bucket.append(item)
+    return {"include": include, "exclude": exclude}
+
+
+def _normalize_sync_link_schedule(raw):
+    """Normalize a sync-link schedule dict (daily / weekly / interval)."""
+    if not isinstance(raw, dict):
+        raw = {}
+    kind = raw.get("kind")
+    if kind not in _SYNC_LINK_SCHEDULE_KINDS:
+        kind = "daily"
+
+    timezone = raw.get("timezone")
+    if not isinstance(timezone, str) or not timezone.strip():
+        timezone = "local"
+    else:
+        timezone = timezone.strip()
+
+    daily_slots = normalize_daily_slots(raw.get("daily_slots"))
+    weekly_slots = normalize_weekly_slots(raw.get("weekly_slots"))
+
+    interval_minutes = coerce_int(raw.get("interval_minutes"))
+    if interval_minutes is not None and interval_minutes <= 0:
+        interval_minutes = None
+
+    interval_anchor_minute = coerce_int(raw.get("interval_anchor_minute"))
+    if interval_anchor_minute is not None and not (0 <= interval_anchor_minute <= 1439):
+        interval_anchor_minute = None
+
+    return {
+        "kind": kind,
+        "timezone": timezone,
+        "daily_slots": daily_slots,
+        "weekly_slots": weekly_slots,
+        "interval_minutes": interval_minutes,
+        "interval_anchor_minute": interval_anchor_minute,
+    }
+
+
+def normalize_sync_link(raw_link):
+    """Normalize one user-configured push-sync link entry.
+
+    Returns None when the entry is structurally unusable (missing id or
+    endpoint). Lenient about optional fields — fills sensible defaults so
+    callers can treat the output as a canonical record.
+    """
+    if not isinstance(raw_link, dict):
+        return None
+
+    raw_id = raw_link.get("id")
+    if not isinstance(raw_id, str):
+        return None
+    link_id = raw_id.strip()
+    if not link_id or len(link_id) > _SYNC_LINK_ID_MAX_LEN:
+        return None
+    if not _SYNC_LINK_ID_PATTERN.match(link_id):
+        return None
+
+    source_ds = raw_link.get("source_datastore_id")
+    target_ds = raw_link.get("target_datastore_id")
+    if not isinstance(source_ds, str) or not source_ds.strip():
+        return None
+    if not isinstance(target_ds, str) or not target_ds.strip():
+        return None
+    source_ds = source_ds.strip()
+    target_ds = target_ds.strip()
+
+    name = raw_link.get("name")
+    if not isinstance(name, str) or not name.strip():
+        name = link_id
+    else:
+        name = name.strip()
+
+    source_namespace = _normalize_namespace(raw_link.get("source_namespace"))
+    target_namespace = _normalize_namespace(raw_link.get("target_namespace"))
+    exclude_namespaces = _normalize_exclude_namespaces(raw_link.get("exclude_namespaces"))
+
+    max_depth = coerce_int(raw_link.get("max_depth"))
+    if max_depth is not None and not (0 <= max_depth <= 7):
+        max_depth = None
+
+    sync_mode = raw_link.get("sync_mode")
+    if sync_mode not in _SYNC_LINK_SYNC_MODES:
+        sync_mode = "all"
+
+    transfer_last = coerce_int(raw_link.get("transfer_last"))
+    if transfer_last is not None and transfer_last < 1:
+        transfer_last = None
+
+    source_settle_minutes = coerce_int(raw_link.get("source_settle_minutes"))
+    if source_settle_minutes is None or source_settle_minutes < 0:
+        source_settle_minutes = 0
+
+    push_grace_minutes = coerce_int(raw_link.get("push_grace_minutes"))
+    if push_grace_minutes is None or push_grace_minutes < 1:
+        push_grace_minutes = 90
+
+    pbs_sync_job_id = raw_link.get("pbs_sync_job_id")
+    if pbs_sync_job_id is not None:
+        if not isinstance(pbs_sync_job_id, str) or not pbs_sync_job_id.strip():
+            pbs_sync_job_id = None
+        else:
+            pbs_sync_job_id = pbs_sync_job_id.strip()
+
+    created_at = raw_link.get("created_at")
+    if not isinstance(created_at, str) or not created_at.strip():
+        created_at = None
+    else:
+        created_at = created_at.strip()
+
+    return {
+        "id": link_id,
+        "name": name,
+        "enabled": bool(raw_link.get("enabled", True)),
+        "source_datastore_id": source_ds,
+        "source_namespace": source_namespace,
+        "target_datastore_id": target_ds,
+        "target_namespace": target_namespace,
+        "exclude_namespaces": exclude_namespaces,
+        "max_depth": max_depth,
+        "sync_mode": sync_mode,
+        "transfer_last": transfer_last,
+        "schedule": _normalize_sync_link_schedule(raw_link.get("schedule")),
+        "source_settle_minutes": source_settle_minutes,
+        "push_grace_minutes": push_grace_minutes,
+        "group_filter": _normalize_group_filter(raw_link.get("group_filter")),
+        "alert_on_missing_group": bool(raw_link.get("alert_on_missing_group", True)),
+        "remove_vanished": bool(raw_link.get("remove_vanished", False)),
+        "pbs_sync_job_id": pbs_sync_job_id,
+        "created_at": created_at,
+    }
+
+
+def normalize_sync_links(raw_links):
+    """Normalize the configured push sync-link list; drops malformed entries."""
+    if not isinstance(raw_links, list):
+        return []
+    result = []
+    seen_ids = set()
+    for raw in raw_links:
+        entry = normalize_sync_link(raw)
+        if entry is None:
+            continue
+        if entry["id"] in seen_ids:
+            continue
+        seen_ids.add(entry["id"])
+        result.append(entry)
+    return result
+
+
 def normalize_acknowledged_alerts(raw_map, now_utc=None):
     """Normalize the user-controlled acknowledged-alert map.
 
@@ -328,6 +537,7 @@ def default_state():
         "last_alerts": {},
         "alert_suppress_until": {},
         "acknowledged_alerts": {},
+        "sync_links": {},
     }
 
 
@@ -793,6 +1003,7 @@ def migrate_state(raw_state):
         "last_alerts": {},
         "alert_suppress_until": {},
         "acknowledged_alerts": {},
+        "sync_links": {},
     }
     if not isinstance(raw_state, dict):
         return state
@@ -810,6 +1021,12 @@ def migrate_state(raw_state):
     state["acknowledged_alerts"] = normalize_acknowledged_alerts(
         raw_state.get("acknowledged_alerts"),
     )
+
+    raw_sync_links = raw_state.get("sync_links")
+    if isinstance(raw_sync_links, dict):
+        state["sync_links"] = {
+            str(k): v for k, v in raw_sync_links.items() if isinstance(v, dict)
+        }
 
     raw_datastores = raw_state.get("datastores")
     if not isinstance(raw_datastores, dict):

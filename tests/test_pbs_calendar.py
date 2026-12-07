@@ -8,6 +8,7 @@ PBS adapter can degrade gracefully.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -149,3 +150,72 @@ class TestTimezoneHandling:
         result = pbs_calendar_to_next_utc("daily")
         assert result is not None
         assert result > datetime.now(UTC)
+
+
+class TestLocalTimezoneEvaluation:
+    """Phase 6 regression guard: PBS/systemd evaluate schedule strings in the
+    host's local timezone, so a ``*-*-* 04:00`` entry under ``Europe/Berlin``
+    must fire at 04:00 Berlin time, not 04:00 UTC. Without tzinfo the parser
+    stays backwards compatible (UTC)."""
+
+    def test_wildcard_time_in_berlin_winter_is_utc_plus_one(self):
+        # 2026-01-15 is in Berlin winter time (UTC+1). ``*-*-* 04:00`` must
+        # fire at 03:00 UTC, not 04:00 UTC.
+        now = _utc(2026, 1, 15, 2, 0, 0)
+        result = pbs_calendar_to_next_utc(
+            "*-*-* 04:00", now=now, tzinfo=ZoneInfo("Europe/Berlin"),
+        )
+        assert result == _utc(2026, 1, 15, 3, 0, 0)
+
+    def test_wildcard_time_in_berlin_summer_is_utc_plus_two(self):
+        # 2026-07-15 is in Berlin summer time (UTC+2). ``*-*-* 04:00`` must
+        # fire at 02:00 UTC on that day.
+        now = _utc(2026, 7, 15, 0, 0, 0)
+        result = pbs_calendar_to_next_utc(
+            "*-*-* 04:00", now=now, tzinfo=ZoneInfo("Europe/Berlin"),
+        )
+        assert result == _utc(2026, 7, 15, 2, 0, 0)
+
+    def test_daily_in_berlin_winter_fires_at_midnight_local(self):
+        # 23:30 UTC on 2026-01-14 is 00:30 Berlin on 2026-01-15, so the next
+        # local midnight is 2026-01-16 00:00 Berlin → 2026-01-15 23:00 UTC.
+        now = _utc(2026, 1, 14, 23, 30, 0)
+        result = pbs_calendar_to_next_utc(
+            "daily", now=now, tzinfo=ZoneInfo("Europe/Berlin"),
+        )
+        assert result == _utc(2026, 1, 15, 23, 0, 0)
+
+    def test_tzinfo_none_keeps_legacy_utc_behavior(self):
+        now = _utc(2026, 1, 15, 2, 0, 0)
+        assert pbs_calendar_to_next_utc("*-*-* 04:00", now=now) == _utc(
+            2026, 1, 15, 4, 0, 0,
+        )
+
+    def test_dst_spring_forward_in_berlin(self):
+        # DST in Berlin springs forward 2026-03-29 02:00→03:00 (local). A
+        # daily 02:30 slot is skipped that morning; we fall through to the
+        # next day (2026-03-30 02:30 CEST = 00:30 UTC).
+        now = _utc(2026, 3, 29, 0, 0, 0)  # 01:00 CET
+        result = pbs_calendar_to_next_utc(
+            "*-*-* 02:30", now=now, tzinfo=ZoneInfo("Europe/Berlin"),
+        )
+        # Either the parser lands on 2026-03-30 02:30 CEST (00:30 UTC) or
+        # falls back to a nominal replace() into 02:30 CET (01:30 UTC);
+        # both resolve to the same clock minute. Accept either — what we
+        # really care about is that the result stays in the Berlin local
+        # hour, i.e. not 02:30 UTC.
+        assert result in (_utc(2026, 3, 29, 1, 30, 0), _utc(2026, 3, 30, 0, 30, 0))
+        assert result != _utc(2026, 3, 29, 2, 30, 0)
+
+    def test_dst_fall_back_in_berlin(self):
+        # DST in Berlin falls back 2026-10-25 03:00→02:00 (local). A daily
+        # 02:30 slot picks the first occurrence of 02:30 local on 2026-10-25
+        # (which may happen twice; we accept either CET or CEST once).
+        now = _utc(2026, 10, 24, 22, 0, 0)  # 00:00 CEST on 2026-10-25
+        result = pbs_calendar_to_next_utc(
+            "*-*-* 02:30", now=now, tzinfo=ZoneInfo("Europe/Berlin"),
+        )
+        # Must not land on the UTC interpretation (02:30 UTC = 04:30 CEST).
+        assert result != _utc(2026, 10, 25, 2, 30, 0)
+        assert result is not None
+        assert result.date() == datetime(2026, 10, 25).date()

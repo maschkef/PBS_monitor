@@ -6,6 +6,7 @@ on invalid input so callers can return a clean 400 response.
 
 import re
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Sentinel returned to the browser instead of actual secret values.
 # The frontend must submit this exact string back for the server to recognise
@@ -358,9 +359,421 @@ def _validate_sources_payload(sources, *, legacy_api_base: str | None = None) ->
                 out["label"] = label.strip()
             if fingerprint:
                 out["fingerprint"] = fingerprint
+            tz = entry.get("timezone")
+            if isinstance(tz, str) and tz.strip():
+                tz_value = tz.strip()
+                if len(tz_value) > 64:
+                    raise ValueError(
+                        f"sources[{idx}].timezone must not exceed 64 "
+                        f"characters."
+                    )
+                if tz_value != "local":
+                    try:
+                        ZoneInfo(tz_value)
+                    except (ZoneInfoNotFoundError, ValueError) as exc:
+                        raise ValueError(
+                            f"sources[{idx}].timezone is not a valid IANA "
+                            f"zone: {tz_value!r}"
+                        ) from exc
+                out["timezone"] = tz_value
             normalised.append(out)
 
     return normalised
+
+
+# ── Push sync-link configuration validation ──────────────────────────────────
+
+_SYNC_LINK_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_SYNC_LINK_ID_MAX_LEN = 64
+_SYNC_LINK_NAME_MAX_LEN = 256
+_SYNC_LINK_NAMESPACE_MAX_LEN = 128
+_SYNC_LINK_DATASTORE_ID_MAX_LEN = 128
+_SYNC_LINK_SYNC_MODES = ("all", "latest")
+_SYNC_LINK_SCHEDULE_KINDS = ("daily", "weekly", "interval")
+_SYNC_LINK_GROUP_FILTER_PREFIXES = ("type:", "group:", "regex:")
+_SYNC_LINK_GROUP_FILTER_TYPES = ("vm", "ct", "host")
+_SYNC_LINK_GROUP_FILTER_MAX_LEN = 256
+_SYNC_LINK_MAX_DEPTH_MAX = 7
+_SYNC_LINK_PBS_JOB_ID_MAX_LEN = 128
+_SYNC_LINK_CREATED_AT_MAX_LEN = 40
+
+
+def _validate_sync_link_namespace(ns: str, field: str) -> str:
+    """Validate a sync-link namespace; returns the trimmed, slash-stripped value."""
+    if not isinstance(ns, str):
+        raise ValueError(f"{field} must be a string.")  # noqa: TRY004
+    if len(ns) > _SYNC_LINK_NAMESPACE_MAX_LEN:
+        raise ValueError(
+            f"{field} must not exceed {_SYNC_LINK_NAMESPACE_MAX_LEN} characters.",
+        )
+    if ns and (ns.startswith("/") or ns.endswith("/")):
+        raise ValueError(f"{field} must not start or end with '/'.")
+    return ns
+
+
+def _validate_sync_link_group_filter_item(item, field: str) -> None:
+    """Validate one entry of group_filter.include / group_filter.exclude."""
+    if not isinstance(item, str):
+        raise ValueError(f"{field} entries must be strings.")  # noqa: TRY004
+    if not item:
+        raise ValueError(f"{field} entries must be non-empty strings.")
+    if len(item) > _SYNC_LINK_GROUP_FILTER_MAX_LEN:
+        raise ValueError(
+            f"{field} entry exceeds "
+            f"{_SYNC_LINK_GROUP_FILTER_MAX_LEN} characters.",
+        )
+    if item.startswith("type:"):
+        value = item[len("type:"):]
+        if value not in _SYNC_LINK_GROUP_FILTER_TYPES:
+            raise ValueError(
+                f"{field} 'type:' entries must be one of "
+                f"{list(_SYNC_LINK_GROUP_FILTER_TYPES)}.",
+            )
+    elif item.startswith("group:"):
+        value = item[len("group:"):]
+        if not value:
+            raise ValueError(f"{field} 'group:' entries must not be empty.")
+    elif item.startswith("regex:"):
+        pattern = item[len("regex:"):]
+        if not pattern:
+            raise ValueError(f"{field} 'regex:' entries must not be empty.")
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(
+                f"{field} invalid regex: {exc}",
+            ) from exc
+    else:
+        raise ValueError(
+            f"{field} entries must start with 'type:', 'group:', or 'regex:'.",
+        )
+
+
+def _validate_sync_link_schedule(schedule, field_prefix: str, coerce_int_fn) -> None:
+    """Validate the schedule block of a push sync-link."""
+    if not isinstance(schedule, dict):
+        raise ValueError(f"{field_prefix} must be an object.")  # noqa: TRY004
+
+    kind = schedule.get("kind")
+    if kind not in _SYNC_LINK_SCHEDULE_KINDS:
+        raise ValueError(
+            f"{field_prefix}.kind must be one of "
+            f"{list(_SYNC_LINK_SCHEDULE_KINDS)}.",
+        )
+
+    timezone = schedule.get("timezone", "local")
+    if not isinstance(timezone, str) or not timezone:
+        raise ValueError(f"{field_prefix}.timezone must be a non-empty string.")
+    if len(timezone) > 64:
+        raise ValueError(f"{field_prefix}.timezone must not exceed 64 characters.")
+    if timezone != "local":
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                f"{field_prefix}.timezone is not a valid IANA zone: {timezone!r}",
+            ) from exc
+
+    if kind == "daily":
+        slots = schedule.get("daily_slots")
+        if not isinstance(slots, list) or not slots:
+            raise ValueError(
+                f"{field_prefix}.daily_slots must be a non-empty list "
+                f"when kind='daily'.",
+            )
+        for i, slot in enumerate(slots):
+            if not isinstance(slot, dict):
+                raise ValueError(  # noqa: TRY004
+                    f"{field_prefix}.daily_slots[{i}] must be an object.",
+                )
+            mod = coerce_int_fn(slot.get("minute_of_day"))
+            if mod is None or not (0 <= mod <= 1439):
+                raise ValueError(
+                    f"{field_prefix}.daily_slots[{i}].minute_of_day "
+                    f"must be between 0 and 1439.",
+                )
+    elif kind == "weekly":
+        slots = schedule.get("weekly_slots")
+        if not isinstance(slots, list) or not slots:
+            raise ValueError(
+                f"{field_prefix}.weekly_slots must be a non-empty list "
+                f"when kind='weekly'.",
+            )
+        for i, slot in enumerate(slots):
+            if not isinstance(slot, dict):
+                raise ValueError(  # noqa: TRY004
+                    f"{field_prefix}.weekly_slots[{i}] must be an object.",
+                )
+            weekday = coerce_int_fn(slot.get("weekday"))
+            if weekday is None or not (0 <= weekday <= 6):
+                raise ValueError(
+                    f"{field_prefix}.weekly_slots[{i}].weekday "
+                    f"must be between 0 (Mon) and 6 (Sun).",
+                )
+            mod = coerce_int_fn(slot.get("minute_of_day"))
+            if mod is None or not (0 <= mod <= 1439):
+                raise ValueError(
+                    f"{field_prefix}.weekly_slots[{i}].minute_of_day "
+                    f"must be between 0 and 1439.",
+                )
+    elif kind == "interval":
+        im = coerce_int_fn(schedule.get("interval_minutes"))
+        if im is None or im <= 0:
+            raise ValueError(
+                f"{field_prefix}.interval_minutes must be a positive integer "
+                f"when kind='interval'.",
+            )
+        anchor = schedule.get("interval_anchor_minute")
+        if anchor is not None and anchor != "":
+            v = coerce_int_fn(anchor)
+            if v is None or not (0 <= v <= 1439):
+                raise ValueError(
+                    f"{field_prefix}.interval_anchor_minute must be between 0 and 1439.",
+                )
+
+
+def _detect_sync_link_cycle(edges: list[tuple[str, str]]) -> None:
+    """Raise ValueError if the directed datastore→datastore graph has a cycle."""
+    adjacency: dict[str, list[str]] = {}
+    nodes: set[str] = set()
+    for src, dst in edges:
+        adjacency.setdefault(src, []).append(dst)
+        nodes.add(src)
+        nodes.add(dst)
+
+    WHITE, GREY, BLACK = 0, 1, 2
+    color = dict.fromkeys(nodes, WHITE)
+
+    def dfs(node: str, stack: list[str]) -> None:
+        color[node] = GREY
+        stack.append(node)
+        for neighbour in adjacency.get(node, []):
+            if color.get(neighbour, WHITE) == GREY:
+                cycle = stack[stack.index(neighbour):] + [neighbour]
+                raise ValueError(
+                    f"sync_links form a cycle at datastore level: "
+                    f"{' -> '.join(cycle)}",
+                )
+            if color.get(neighbour, WHITE) == WHITE:
+                dfs(neighbour, stack)
+        stack.pop()
+        color[node] = BLACK
+
+    for node in nodes:
+        if color[node] == WHITE:
+            dfs(node, [])
+
+
+def _validate_sync_links_payload(sync_links, coerce_int_fn) -> list[dict]:
+    """Validate a user-supplied ``sync_links`` list.
+
+    Raises ``ValueError`` with a human-readable message for any invalid field.
+    Returns a canonicalised list of entries suitable for persisting straight
+    to ``config.json`` (identity-preserving: same field order, trimmed values).
+    """
+    if sync_links is None:
+        return []
+    if not isinstance(sync_links, list):
+        raise ValueError("sync_links must be a list.")  # noqa: TRY004
+
+    validated: list[dict] = []
+    seen_ids: set[str] = set()
+    cycle_edges: list[tuple[str, str]] = []
+
+    for idx, raw in enumerate(sync_links):
+        prefix = f"sync_links[{idx}]"
+        if not isinstance(raw, dict):
+            raise ValueError(f"{prefix} must be an object.")  # noqa: TRY004
+
+        link_id = raw.get("id")
+        if not isinstance(link_id, str) or not link_id.strip():
+            raise ValueError(f"{prefix}.id must be a non-empty string.")
+        link_id = link_id.strip()
+        if len(link_id) > _SYNC_LINK_ID_MAX_LEN:
+            raise ValueError(
+                f"{prefix}.id must not exceed {_SYNC_LINK_ID_MAX_LEN} characters.",
+            )
+        if not _SYNC_LINK_ID_PATTERN.match(link_id):
+            raise ValueError(
+                f"{prefix}.id must match "
+                f"{_SYNC_LINK_ID_PATTERN.pattern!r} (got {link_id!r}).",
+            )
+        if link_id in seen_ids:
+            raise ValueError(
+                f"{prefix}.id duplicates an earlier entry ({link_id!r}).",
+            )
+        seen_ids.add(link_id)
+
+        name = raw.get("name", link_id)
+        if not isinstance(name, str):
+            raise ValueError(f"{prefix}.name must be a string.")  # noqa: TRY004
+        name = name.strip() or link_id
+        if len(name) > _SYNC_LINK_NAME_MAX_LEN:
+            raise ValueError(
+                f"{prefix}.name must not exceed {_SYNC_LINK_NAME_MAX_LEN} characters.",
+            )
+
+        for key in ("source_datastore_id", "target_datastore_id"):
+            val = raw.get(key)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"{prefix}.{key} must be a non-empty string.")
+            if len(val) > _SYNC_LINK_DATASTORE_ID_MAX_LEN:
+                raise ValueError(
+                    f"{prefix}.{key} must not exceed "
+                    f"{_SYNC_LINK_DATASTORE_ID_MAX_LEN} characters.",
+                )
+
+        source_ds = raw["source_datastore_id"].strip()
+        target_ds = raw["target_datastore_id"].strip()
+
+        source_ns = _validate_sync_link_namespace(
+            raw.get("source_namespace", ""), f"{prefix}.source_namespace",
+        )
+        target_ns = _validate_sync_link_namespace(
+            raw.get("target_namespace", ""), f"{prefix}.target_namespace",
+        )
+
+        if source_ds == target_ds and source_ns == target_ns:
+            raise ValueError(
+                f"{prefix} points source and target at the same datastore + namespace "
+                f"({source_ds!r}, ns={source_ns!r}).",
+            )
+
+        exclude_ns = raw.get("exclude_namespaces", [])
+        if not isinstance(exclude_ns, list):
+            raise ValueError(f"{prefix}.exclude_namespaces must be a list.")  # noqa: TRY004
+        for i, ns in enumerate(exclude_ns):
+            _validate_sync_link_namespace(
+                ns, f"{prefix}.exclude_namespaces[{i}]",
+            )
+
+        if "max_depth" in raw and raw["max_depth"] is not None:
+            md = coerce_int_fn(raw["max_depth"])
+            if md is None or not (0 <= md <= _SYNC_LINK_MAX_DEPTH_MAX):
+                raise ValueError(
+                    f"{prefix}.max_depth must be null or an integer between "
+                    f"0 and {_SYNC_LINK_MAX_DEPTH_MAX}.",
+                )
+
+        sync_mode = raw.get("sync_mode", "all")
+        if sync_mode not in _SYNC_LINK_SYNC_MODES:
+            raise ValueError(
+                f"{prefix}.sync_mode must be one of {list(_SYNC_LINK_SYNC_MODES)}.",
+            )
+
+        if "transfer_last" in raw and raw["transfer_last"] is not None:
+            tl = coerce_int_fn(raw["transfer_last"])
+            if tl is None or tl < 1:
+                raise ValueError(
+                    f"{prefix}.transfer_last must be null or a positive integer.",
+                )
+
+        settle = coerce_int_fn(raw.get("source_settle_minutes", 0))
+        if settle is None or settle < 0:
+            raise ValueError(
+                f"{prefix}.source_settle_minutes must be a non-negative integer.",
+            )
+
+        grace = coerce_int_fn(raw.get("push_grace_minutes", 90))
+        if grace is None or grace < 1:
+            raise ValueError(
+                f"{prefix}.push_grace_minutes must be a positive integer.",
+            )
+
+        schedule = raw.get("schedule")
+        _validate_sync_link_schedule(schedule, f"{prefix}.schedule", coerce_int_fn)
+
+        group_filter = raw.get("group_filter", {"include": [], "exclude": []})
+        if not isinstance(group_filter, dict):
+            raise ValueError(f"{prefix}.group_filter must be an object.")  # noqa: TRY004
+        for bucket in ("include", "exclude"):
+            values = group_filter.get(bucket, [])
+            if not isinstance(values, list):
+                raise ValueError(  # noqa: TRY004
+                    f"{prefix}.group_filter.{bucket} must be a list.",
+                )
+            for i, item in enumerate(values):
+                _validate_sync_link_group_filter_item(
+                    item, f"{prefix}.group_filter.{bucket}[{i}]",
+                )
+
+        alert_on_missing = raw.get("alert_on_missing_group", True)
+        if not isinstance(alert_on_missing, bool):
+            raise ValueError(  # noqa: TRY004
+                f"{prefix}.alert_on_missing_group must be a boolean.",
+            )
+
+        remove_vanished = raw.get("remove_vanished", False)
+        if not isinstance(remove_vanished, bool):
+            raise ValueError(  # noqa: TRY004
+                f"{prefix}.remove_vanished must be a boolean.",
+            )
+
+        enabled = raw.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"{prefix}.enabled must be a boolean.")  # noqa: TRY004
+
+        pbs_job_id = raw.get("pbs_sync_job_id")
+        if pbs_job_id is not None:
+            if not isinstance(pbs_job_id, str):
+                raise ValueError(
+                    f"{prefix}.pbs_sync_job_id must be a string or null.",
+                )
+            if len(pbs_job_id) > _SYNC_LINK_PBS_JOB_ID_MAX_LEN:
+                raise ValueError(
+                    f"{prefix}.pbs_sync_job_id must not exceed "
+                    f"{_SYNC_LINK_PBS_JOB_ID_MAX_LEN} characters.",
+                )
+            pbs_job_id = pbs_job_id.strip() or None
+
+        created_at = raw.get("created_at")
+        if created_at is not None and created_at != "":
+            if not isinstance(created_at, str):
+                raise ValueError(
+                    f"{prefix}.created_at must be an ISO 8601 string.",
+                )
+            if len(created_at) > _SYNC_LINK_CREATED_AT_MAX_LEN:
+                raise ValueError(
+                    f"{prefix}.created_at must not exceed "
+                    f"{_SYNC_LINK_CREATED_AT_MAX_LEN} characters.",
+                )
+
+        # Collapse namespaces for cycle detection to the datastore level.
+        # Same-datastore entries with disjoint namespaces are legal rewrites
+        # (the overlapping-namespace case is rejected above), so only cross-
+        # datastore edges feed the DAG check.
+        if source_ds != target_ds:
+            cycle_edges.append((source_ds, target_ds))
+
+        validated.append({
+            "id": link_id,
+            "name": name,
+            "enabled": enabled,
+            "source_datastore_id": source_ds,
+            "source_namespace": source_ns,
+            "target_datastore_id": target_ds,
+            "target_namespace": target_ns,
+            "exclude_namespaces": [ns.strip().strip("/") for ns in exclude_ns],
+            "max_depth": raw.get("max_depth") if raw.get("max_depth") is None
+            else coerce_int_fn(raw["max_depth"]),
+            "sync_mode": sync_mode,
+            "transfer_last": raw.get("transfer_last") if raw.get("transfer_last") is None
+            else coerce_int_fn(raw["transfer_last"]),
+            "schedule": schedule,
+            "source_settle_minutes": settle,
+            "push_grace_minutes": grace,
+            "group_filter": {
+                "include": list(group_filter.get("include", [])),
+                "exclude": list(group_filter.get("exclude", [])),
+            },
+            "alert_on_missing_group": alert_on_missing,
+            "remove_vanished": remove_vanished,
+            "pbs_sync_job_id": pbs_job_id,
+            "created_at": created_at if created_at else None,
+        })
+
+    _detect_sync_link_cycle(cycle_edges)
+    return validated
 
 
 def _validate_group_rule_payload(payload: dict) -> None:

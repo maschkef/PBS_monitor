@@ -55,6 +55,8 @@ from alerting.normalization import (
     normalize_rescale_entries,
     normalize_snapshot_entries,
     normalize_storage_history,
+    normalize_sync_link,  # noqa: F401 — re-export for webui.app
+    normalize_sync_links,
     normalize_weekly_slots,
     promote_storage_history,
     prune_storage_history,
@@ -99,6 +101,10 @@ from alerting.sources import (
     validate_source_entries,
 )
 from alerting.status_feed import enrich_alert as _enrich_alert_with_status_feed
+from alerting.sync_links import (
+    collect_managed_target_groups,
+    evaluate_sync_links,
+)
 
 # ─── Configuration ───────────────────────────────────────────────────────────
 
@@ -143,6 +149,9 @@ ALERT_TITLE_TO_TYPE_KEY: dict[str, str] = {
     "Immutable Backup Disable Pending":  "immutable_disable_pending",
     "Replication Never Synced":          "replication_never_synced",
     "Replication Stale":                 "replication_stale",
+    "Push Sync Missed":                  "push_sync_missed",
+    "Push Group Missing":                "push_group_missing",
+    "Push Sync Failed":                  "push_sync_failed",
 }
 MAX_CURRENT_SNAPSHOT_DETAILS = 24
 MAX_OBSERVED_SNAPSHOT_HISTORY = 1000
@@ -214,6 +223,11 @@ DEFAULT_CONFIG = {
     # single implicit remote_backups entry synthesised from `api_base`.
     # Phase 4 of the multi-source plan adds support for type="pbs".
     "sources": [],
+    # Declarative push-sync links between a source datastore (typically a
+    # local PBS) and a target datastore (typically the cloud).  Empty list
+    # keeps the pre-sync-links behaviour; later phases consume this list
+    # for 2-pass evaluation and cascade suppression.
+    "sync_links": [],
 }
 
 
@@ -347,6 +361,7 @@ def load_config():
         merged["sources"] = _resolve_sources(
             cfg.get("sources"), merged.get("api_base"),
         )
+        merged["sync_links"] = normalize_sync_links(cfg.get("sync_links"))
         return merged
 
     if example_path.exists():
@@ -363,6 +378,7 @@ def load_config():
     return {
         **DEFAULT_CONFIG,
         "sources": _resolve_sources(None, DEFAULT_CONFIG.get("api_base")),
+        "sync_links": [],
     }
 
 
@@ -737,8 +753,24 @@ def ensure_datastore_state(state, ds_id, name, config=None, *, source_id=None, s
     return ds_state
 
 
-def apply_backup_inventory_state(ds, ds_state, backup_inventory, config, group_rules=None, persist_group_rules=False):
-    """Persist live backup inventory and evaluate conservative backup alerts."""
+def apply_backup_inventory_state(
+    ds, ds_state, backup_inventory, config,
+    group_rules=None, persist_group_rules=False,
+    *, evaluate_schedules=True, managed_target_groups=None,
+):
+    """Persist live backup inventory and evaluate conservative backup alerts.
+
+    ``evaluate_schedules`` and ``managed_target_groups`` support the Phase 3
+    2-pass monitor loop:
+
+    - ``evaluate_schedules=False`` skips ``evaluate_missed_backup_alerts`` for
+      every group and stashes the eligible groups under
+      ``ds_state["_pending_schedule_eval"]`` so the caller can finish the
+      evaluation after the full ``managed_target_groups`` set is known.
+    - ``managed_target_groups`` is an optional set of
+      ``(datastore_id, group_key)`` tuples whose groups must be skipped
+      because they are the target of an active push-sync link.
+    """
     raw_summary = migrate_inventory_summary(backup_inventory.get("summary"))
     metric_backup_count = coerce_int((ds.get("metrics") or {}).get("backup_count")) or 0
     tzinfo = get_schedule_timezone(config)
@@ -922,6 +954,8 @@ def apply_backup_inventory_state(ds, ds_state, backup_inventory, config, group_r
     learned_group_count = 0
     active_slot_count = 0
     learning_enabled = (config.get("schedule_learning") or {}).get("enabled", True)
+    managed = managed_target_groups or set()
+    eligible_eval_keys: list[str] = []
     for group_key in current_group_keys:
         group_state = backup_groups[group_key]
         rule_key, rule = ensure_group_rule(group_rules, datastore_id, group_state)
@@ -957,7 +991,21 @@ def apply_backup_inventory_state(ds, ds_state, backup_inventory, config, group_r
             # First observation this run: we have snapshot history but no prior baseline.
             # Skip missed-backup evaluation to avoid false-positive alerts on startup.
             continue
+        if not evaluate_schedules:
+            # Defer evaluation until the caller knows the full set of managed
+            # (push-sync-target) groups; run_check() replays these in Pass 2.
+            eligible_eval_keys.append(group_key)
+            continue
+        if (datastore_id, group_key) in managed:
+            # Managed by an active push-sync link — Pass 2 of run_check will
+            # leave these silent to avoid cascading alerts from the source.
+            continue
         alerts.extend(evaluate_missed_backup_alerts(ds, group_state, effective_model, config, tzinfo))
+
+    if not evaluate_schedules:
+        ds_state["_pending_schedule_eval"] = {"group_keys": eligible_eval_keys}
+    else:
+        ds_state.pop("_pending_schedule_eval", None)
 
     ds_state["schedule_summary"] = {
         "learned_group_count": learned_group_count,
@@ -971,8 +1019,18 @@ def apply_backup_inventory_state(ds, ds_state, backup_inventory, config, group_r
     return (alerts, summary_line, rules_changed)
 
 
-def check_datastore(ds, config, state, backup_inventory=None, group_rules=None, persist_group_rules=False):
-    """Check a single datastore for problems. Returns alerts and backup status."""
+def check_datastore(
+    ds, config, state, backup_inventory=None, group_rules=None,
+    persist_group_rules=False, *, evaluate_schedules=True,
+    managed_target_groups=None,
+):
+    """Check a single datastore for problems. Returns alerts and backup status.
+
+    ``evaluate_schedules`` and ``managed_target_groups`` flow through to
+    :func:`apply_backup_inventory_state`; see its docstring for the Phase 3
+    2-pass semantics. Default behaviour (both kwargs omitted) is identical to
+    the pre-Phase-3 single-pass flow.
+    """
     alerts = []
     ds_id = ds.get("id", "")
     name = ds.get("name", ds.get("id", "unknown"))
@@ -1094,6 +1152,8 @@ def check_datastore(ds, config, state, backup_inventory=None, group_rules=None, 
             config,
             group_rules=group_rules,
             persist_group_rules=persist_group_rules,
+            evaluate_schedules=evaluate_schedules,
+            managed_target_groups=managed_target_groups,
         )
         alerts.extend(backup_alerts)
         if rules_changed and persist_group_rules and group_rules is not None:
@@ -1170,6 +1230,46 @@ def _resolve_alert_priority(alert, prio_cfg: dict):
 def _platform_alert_key(source_id: str, title: str) -> str:
     """Build the per-source `last_alerts` key for a platform-level alert."""
     return f"platform:{source_id}:{title}"
+
+
+def _collect_pbs_sync_runtime(sync_links, pbs_adapters_by_id):
+    """Map ``pbs_sync_job_id`` → runtime dict for every sync-link with a PBS job.
+
+    Walks each enabled ``sync_links`` entry that carries ``pbs_sync_job_id``,
+    resolves the PBS adapter via the link's ``source_datastore_id`` (shape
+    ``pbs:<source_id>:<store>``), and queries
+    ``fetch_sync_job_tasks(store, job_id)``. Per-link failures are caught and
+    logged so one unreachable PBS can't suppress the rest of the sync-link
+    evaluation — those links just end up with ``runtime=None`` and the engine
+    falls back to the declarative schedule.
+    """
+    runtime: dict = {}
+    if not sync_links or not pbs_adapters_by_id:
+        return runtime
+    for link in sync_links:
+        if not link.get("enabled", True):
+            continue
+        job_id = link.get("pbs_sync_job_id")
+        if not job_id:
+            continue
+        source_ds_id = link.get("source_datastore_id") or ""
+        if not source_ds_id.startswith("pbs:"):
+            continue
+        parts = source_ds_id.split(":", 2)
+        if len(parts) < 3 or not parts[1] or not parts[2]:
+            continue
+        source_id, store = parts[1], parts[2]
+        adapter = pbs_adapters_by_id.get(source_id)
+        if adapter is None:
+            continue
+        try:
+            runtime[job_id] = adapter.fetch_sync_job_tasks(store, job_id)
+        except Exception as e:  # noqa: BLE001 — isolate per-link, never abort
+            print(
+                f"[sync-link {link.get('id')!r}] PBS task probe failed: {e}"
+            )
+            continue
+    return runtime
 
 
 def _maybe_run_pbs_backfill(adapter, ds, storage_history, config, now_ts):
@@ -1287,6 +1387,18 @@ def run_check(config, state):
         (config.get("schedule_learning") or {}).get("snapshot_retention_count")
     ) or MAX_CURRENT_SNAPSHOT_DETAILS)
 
+    # Phase 3: the monitor cycle is split in two passes so push-sync links can
+    # observe data from every source before deciding what to alert on.  Pass 1
+    # collects the ds dicts + inventory + non-schedule alerts; Pass 2 runs the
+    # deferred missed-backup evaluation against ``managed_target_groups`` and
+    # the ``evaluate_sync_links`` engine.
+    pass2_datastores: list[tuple[dict, str]] = []
+    fetched_datastore_ids: set[str] = set()
+    # Phase 6: PBS adapters by source_id so sync-link evaluation can probe
+    # /nodes/{node}/tasks?typefilter=syncjob for running/last-finished state
+    # when a link carries ``pbs_sync_job_id``.
+    pbs_adapters_by_id: dict[str, object] = {}
+
     # Iterate over all configured sources. Platform-level alerts (health,
     # fetch failures) are keyed per source so each source's cooldown state
     # is tracked independently. Phase 7: alerts also carry `source_id` so
@@ -1301,6 +1413,8 @@ def run_check(config, state):
         try:
             adapter = build_source(source_cfg)
             source_id = adapter.source_id
+            if (source_cfg.get("type") or "remote_backups") == "pbs":
+                pbs_adapters_by_id[source_id] = adapter
 
             # Check API health first
             health = adapter.check_health()
@@ -1407,9 +1521,13 @@ def run_check(config, state):
                     backup_inventory=backup_inventory,
                     group_rules=group_rules,
                     persist_group_rules=True,
+                    evaluate_schedules=False,
                 )
 
                 ds_id = ds.get("id", "")
+                if ds_id and backup_inventory is not None:
+                    pass2_datastores.append((ds, ds_id))
+                    fetched_datastore_ids.add(ds_id)
                 if ds_id:
                     recovered_state = state["datastores"].get(ds_id)
                     if isinstance(recovered_state, dict) and recovered_state.get("vanished_at"):
@@ -1481,6 +1599,53 @@ def run_check(config, state):
                 key=_platform_alert_key(source_id, "Monitoring API Error"),
                 source_id=source_id,
             ))
+
+    # ── Phase 3 Pass 2: deferred schedule eval + sync-link evaluation ─────
+    sync_links_cfg = config.get("sync_links") or []
+    managed_target_groups = collect_managed_target_groups(
+        sync_links_cfg, state, config,
+    )
+    tzinfo = get_schedule_timezone(config)
+    pass2_alerts: list[Alert] = []
+    for ds, ds_id in pass2_datastores:
+        ds_state = state.get("datastores", {}).get(ds_id)
+        if not isinstance(ds_state, dict):
+            continue
+        pending = ds_state.pop("_pending_schedule_eval", None)
+        if not pending:
+            continue
+        for group_key in pending.get("group_keys") or []:
+            if (ds_id, group_key) in managed_target_groups:
+                continue
+            group_state = (ds_state.get("backup_groups") or {}).get(group_key)
+            if not isinstance(group_state, dict):
+                continue
+            effective_model = group_state.get("schedule_model")
+            if not isinstance(effective_model, dict):
+                continue
+            pass2_alerts.extend(evaluate_missed_backup_alerts(
+                ds, group_state, effective_model, config, tzinfo,
+            ))
+
+    if sync_links_cfg:
+        pbs_sync_runtime = _collect_pbs_sync_runtime(
+            sync_links_cfg, pbs_adapters_by_id,
+        )
+        sync_alerts, sync_link_states = evaluate_sync_links(
+            sync_links_cfg, state, config,
+            fetched_datastore_ids=fetched_datastore_ids,
+            pbs_sync_runtime=pbs_sync_runtime,
+        )
+        state["sync_links"] = sync_link_states
+        pass2_alerts.extend(sync_alerts)
+    else:
+        state["sync_links"] = {}
+
+    if pass2_alerts:
+        print("\nPush-sync / deferred-schedule evaluation:")
+        for a in pass2_alerts:
+            print(f"    ⚠ {a.title}: {a.message}")
+    all_alerts.extend(pass2_alerts)
 
     # Auto-clear user acknowledgements that have resolved (alert_key no longer
     # appears in this cycle's alerts) or whose expires_at has passed.

@@ -137,8 +137,12 @@ Paste the result (colons-separated or without colons) as the `fingerprint` field
 | `GET /api2/json/config/datastore/{store}` | `fetch_datastores` | `gc-schedule`, `verify-new` configuration |
 | `GET /api2/json/config/verify` | `fetch_datastores` | Verification jobs for schedule + `outdated-after` |
 | `GET /api2/json/config/prune` | `fetch_datastores` | Prune jobs for retention policy |
+| `GET /api2/json/config/sync` *(optional)* | `fetch_sync_jobs` | Lists `push`-direction sync jobs — used by the WebUI **Import from PBS** assistant and to resolve `pbs_sync_job_id` referenced from `sync_links[]`. Graceful degradation on `401` / `403` / `404` (empty list) |
+| `GET /api2/json/nodes/{node}/tasks?typefilter=syncjob&store={store}` *(optional)* | `fetch_sync_job_tasks` | Last/running sync-job task for a push link. Lets the monitor defer `Push Sync Missed` while the task is running and emit `Push Sync Failed` immediately on a bad last status |
 
 All requests use `Authorization: PBSAPIToken=<token>` and a 15 s timeout — identical to the Cloud adapter.
+
+> **Optional PBS Sync API permissions.** The two rows marked *(optional)* above only run when at least one `sync_link` references a `pbs_sync_job_id`. `Datastore.Audit` + `Sys.Audit` cover most PBS installations, but some setups also require `Remote.Audit` on `/remote` — test with your monitor token. Missing permissions degrade gracefully to "no task info" without breaking the declarative evaluation.
 
 ## Storage-history backfill from PBS RRD
 
@@ -180,6 +184,8 @@ Not every alert type makes sense for every source. The table shows which alerts 
 | Host Offline (platform health) | ✅ | — | Cloud-only platform health channel |
 | API Unreachable / Unhealthy | ✅ | ✅ | Any source going down fires a per-source alert |
 | Ntfy Delivery Failed / Heartbeat Failed | ✅ | ✅ | Infrastructure alerts, source-independent |
+| Push Sync Missed / Push Group Missing | ✅ (as target) | ✅ (as target) | Driven by `sync_links[]`; fires on the push **target** when a snapshot that exists on the source is still missing after `T_push + push_grace_minutes`. See [sync_links.md](sync_links.md) |
+| Push Sync Failed | ✅ (as target) | ✅ (as target) | Emitted when a link has `pbs_sync_job_id` set and the last PBS sync task status is not `OK` |
 
 Fields that are PBS-foreign (`autoscaling`, `rescale_history`, `immutable_backup`, `replication`) are **omitted** from the datastore dict rather than set to `None`; the UI panels for them are skipped automatically for PBS entries.
 
@@ -206,6 +212,7 @@ The prefix is parsed by the WebUI to route backup-browser requests to the right 
 
 - [docs/architecture.md](architecture.md) — multi-source adapter pattern overview
 - [docs/alerting_monitor.md](alerting_monitor.md) — how alerts are composed per source
+- [docs/sync_links.md](sync_links.md) — declarative PBS → cloud push-sync links (and the optional PBS `/config/sync` integration)
 - [alerting/sources/registry.py](../alerting/sources/registry.py) — config validation + adapter factory
 - [alerting/sources/pbs.py](../alerting/sources/pbs.py) — PBS adapter implementation
 - [tests/test_source_pbs.py](../tests/test_source_pbs.py) — unit tests covering every endpoint

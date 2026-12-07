@@ -148,7 +148,8 @@ def test_alerting_panel_acknowledge_cycle(logged_in_page, console_watcher, reset
 
 SETTINGS_TABS = [
     "tab-notify", "tab-thresholds", "tab-quiet", "tab-learning",
-    "tab-history", "tab-status-feed", "tab-sources", "tab-cron", "tab-about",
+    "tab-history", "tab-status-feed", "tab-sources", "tab-sync-links",
+    "tab-cron", "tab-about",
 ]
 
 
@@ -161,12 +162,35 @@ def _open_settings(page):
     page.wait_for_selector("#settingsModal", state="visible")
 
 
-def test_settings_all_nine_tabs_render(logged_in_page, console_watcher):
+def test_settings_all_tabs_render(logged_in_page, console_watcher):
     page = logged_in_page
     _open_settings(page)
     for tab in SETTINGS_TABS:
         page.locator(f"button[onclick^=\"switchTab('{tab}'\"]").click()
         page.wait_for_selector(f"#{tab}.tab-panel.active", state="visible", timeout=2_000)
+    console_watcher.assert_clean()
+
+
+def test_push_links_tab_renders_seeded_link(logged_in_page, console_watcher):
+    """The seed's ``homelab-to-prod`` sync-link entry must render in the editor
+    list and the preview endpoint must respond with its runtime status."""
+    page = logged_in_page
+    _open_settings(page)
+    with page.expect_response(
+        lambda r: r.url.endswith("/api/alerting/sync-links/preview")
+        and r.request.method == "GET"
+        and r.ok,
+        timeout=10_000,
+    ):
+        page.locator("button[onclick^=\"switchTab('tab-sync-links'\"]").click()
+    page.wait_for_selector("#tab-sync-links.tab-panel.active", state="visible", timeout=2_000)
+    # One seeded link → one editor row rendered and the empty-state hidden.
+    page.wait_for_selector("#syncLinksList .sync-link-editor", timeout=5_000)
+    empty = page.locator("#syncLinksEmpty")
+    assert empty.evaluate("el => el.style.display") == "none"
+    # Overview table surfaces the link's status pill.
+    page.wait_for_selector("#syncLinksOverview .sync-link-overview-table", timeout=5_000)
+    assert page.locator("#syncLinksOverview .sync-status-pill").count() >= 1
     console_watcher.assert_clean()
 
 

@@ -315,6 +315,7 @@ python -m alerting.monitor --daemon 1800
 - **Alert-Cooldown** — Verhindert Spam bei anhaltenden Problemen
 - **Persistenter State** — versionierte Snapshot-Historie pro Backup-Gruppe
 - **Benachrichtigungs-History-Log** — jeder versendete Alert (inkl. Test-Benachrichtigungen aus der Web UI) wird an `notification_log.json` angehängt; über das 📋 Log-Panel der Web UI einsehbar und löschbar
+- **Push-Sync-Links (PBS → Cloud)** — deklarativer Verweis von einem lokalen PBS-Datastore (Push-Quelle) auf einen `remote-backups.com`-Datastore (Push-Ziel). Der Monitor unterdrückt kaskadierte `Missed Backup Window`-Alarme auf dem Ziel, warnt pro Gruppe wenn ein Snapshot nach Push-Fenster + Grace noch fehlt (`Push Sync Missed` / `Push Group Missing`) und korreliert optional mit einem echten PBS-`/config/sync`-Job (Running-Task-Hold und sofortiger `Push Sync Failed`). Konfigurierbar unter **Settings → Push Links**; vollständige Referenz: [docs/sync_links.md](docs/sync_links.md)
 
 ![Demo: Alerting-Workflow](screenshots/demos/alerting_workflow.gif)
 
@@ -503,7 +504,10 @@ Bei manueller Konfiguration (Option 2 oben) wird die Datei `alerting/config.json
   "host_overrides": [],
 
   "_comment_sources": "Optionale Liste von Datastore-Quellen (Cloud + lokaler PBS). Leer [] lassen, um das Top-Level-Feld api_base als einzelne implizite remote_backups-Quelle zu nutzen.",
-  "sources": []
+  "sources": [],
+
+  "_comment_sync_links": "Optionale deklarative Push-Sync-Links zwischen einem Quell-Datastore (typischerweise ein lokaler PBS) und einem Ziel-Datastore (typischerweise remote-backups.com). Siehe docs/sync_links.md.",
+  "sync_links": []
 }
 ```
 
@@ -560,6 +564,7 @@ Unterstützte manuelle Schedule-Typen sind `daily`, `weekly` und `interval`.
 | `status_feed.default_host` | Globaler Fallback-Host für das Status-Feed-Matching (z. B. `dus1-1.pbs-host.de`). Leer bedeutet: kein Match, es sei denn `host_overrides` liefert einen. Max. 253 Zeichen |
 | `host_overrides` | Liste von `{datastore_id, namespace, host}`-Einträgen, die den Host für das Status-Feed-Matching überschreiben. Leerer `namespace` gilt für den gesamten Datastore; der spezifischste Treffer gewinnt. Einträge müssen pro `(datastore_id, namespace)`-Paar eindeutig sein. In der Web UI im Settings-Tab **Status Feed** konfigurierbar |
 | `sources` | Optionale Liste von Datastore-Quellen (`type: "remote_backups"` oder `"pbs"`). Leer `[]` lassen, um das Top-Level-Feld `api_base` als implizite Cloud-Quelle zu nutzen. In der Web UI unter **Settings → Sources** konfigurierbar — siehe [docs/pbs_source.md](docs/pbs_source.md) |
+| `sync_links` | Optionale deklarative Push-Sync-Links zwischen einem Quell-Datastore (typischerweise ein lokaler PBS) und einem Ziel-Datastore (typischerweise ein `remote-backups.com`-Cloud-Datastore). Jeder Eintrag pinnt Push-Zeitplan, Grace-Fenster, Group-Filter und optional eine PBS-`/config/sync`-Job-ID. In der Web UI unter **Settings → Push Links** konfigurierbar — vollständige Feldreferenz und Alert-Katalog: [docs/sync_links.md](docs/sync_links.md) |
 
 Folgende Werte können auch als Umgebungsvariablen gesetzt werden (in `.env` oder der Shell):
 
@@ -579,14 +584,14 @@ Jeder Alert-Typ hat eine **Basis-Priorität**, die seinen Severity-Tier bestimmt
 | Basis | Tier | Alert-Typen |
 |-------|------|-------------|
 | 5 → critical | Standard: 5 (urgent) | Storage ≥ Crit%, Verification failed, All Backups Gone, API unreachable, Heartbeat failed |
-| 4 → warning | Standard: 4 (high) | GC failed, Host offline, verpasstes Backup-Fenster/-Intervall, Replication stale/never synced, Immutable Disable pending, Snapshots unerwartet entfernt |
+| 4 → warning | Standard: 4 (high) | GC failed, Host offline, verpasstes Backup-Fenster/-Intervall, Replication stale/never synced, Immutable Disable pending, Snapshots unerwartet entfernt, Push Sync Missed, Push Group Missing, Push Sync Failed |
 | 3 (kein Tier-Mapping) | bleibt 3 (default) | Storage ≥ Warn%, GC overdue/never ran, Verification overdue/never ran |
 
 Wenn `schedule_learning.downgrade_when_offschedule` aktiviert ist, werden Alerts für verpasste Backup-Fenster/-Intervalle mit Priorität `3` gesendet und vorübergehend bis zum nächsten erwarteten Backup-Zeitpunkt unterdrückt, sobald am selben Tag bereits ein Off-Schedule-Snapshot erkannt wurde.
 
 > **Per-Alert-Overrides** (z. B. `"gc_never_ran": 2`) haben Vorrang vor Basis-Priorität und Tier-Defaults. Schlüssel auf `"ignore"` setzen um den Alert-Typ vollständig zu unterdrücken; auf `null` setzen oder weglassen um auf das Tier-Verhalten zurückzufallen.
 
-**Gültige per_alert-Schlüssel:** `gc_failed`, `gc_never_ran`, `gc_overdue`, `verification_failed`, `verification_never_ran`, `verification_overdue`, `storage_warning`, `storage_critical`, `all_backups_gone`, `snapshots_unexpectedly_removed`, `missed_backup_window`, `missed_backup_interval`, `host_offline`, `api_unreachable`, `api_unhealthy`, `monitoring_api_error`, `heartbeat_failed`, `ntfy_delivery_failed`, `immutable_disable_pending`, `replication_never_synced`, `replication_stale`
+**Gültige per_alert-Schlüssel:** `gc_failed`, `gc_never_ran`, `gc_overdue`, `verification_failed`, `verification_never_ran`, `verification_overdue`, `storage_warning`, `storage_critical`, `all_backups_gone`, `snapshots_unexpectedly_removed`, `missed_backup_window`, `missed_backup_interval`, `host_offline`, `api_unreachable`, `api_unhealthy`, `monitoring_api_error`, `heartbeat_failed`, `ntfy_delivery_failed`, `immutable_disable_pending`, `replication_never_synced`, `replication_stale`, `push_sync_missed`, `push_group_missing`, `push_sync_failed`
 
 </details>
 
@@ -672,6 +677,7 @@ PBS_monitor/
 │   ├── alerting_schedule.md
 │   ├── pbs_source.md
 │   ├── release_process.md
+│   ├── sync_links.md
 │   ├── webui_alerting_ui.md
 │   ├── webui_app.md
 │   └── webui_utils.md
@@ -705,6 +711,7 @@ PBS_monitor/
     ├── notification.py             # ntfy-Benachrichtigungs-Versand
     ├── schedule.py                 # Schedule-Learning und Missed-Backup-Erkennung
     ├── status_feed.py              # Status-Feed-Enrichment (remote-backups.com)
+    ├── sync_links.py               # Push-Sync-Link-Auswertung (PBS → Cloud)
     ├── sources/                    # Quellen-Adapter (remote_backups & lokaler PBS)
     │   ├── base.py
     │   ├── pbs.py                  # Lokaler PBS REST-API-Adapter

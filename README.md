@@ -314,6 +314,7 @@ python -m alerting.monitor --daemon 1800
 - **Alert cooldown** — prevents spam for persistent issues
 - **Persistent state** — versioned per-group snapshot history retained across runs
 - **Notification history log** — every dispatched alert (including test notifications sent from the Web UI) is appended to `notification_log.json`; viewable and clearable from the Web UI 📋 Log panel
+- **Push sync links (PBS → cloud)** — declaratively link a local PBS datastore (push source) to a `remote-backups.com` datastore (push target). The monitor suppresses cascaded `Missed Backup Window` alerts on the target, warns per-group when a snapshot that exists on the source is still missing after the push window + grace (`Push Sync Missed` / `Push Group Missing`), and optionally correlates with a real PBS `/config/sync` job for a running-task hold and immediate `Push Sync Failed`. Configurable via **Settings → Push Links**; see [docs/sync_links.md](docs/sync_links.md) for the full reference
 
 ![Alerting workflow demo](screenshots/demos/alerting_workflow.gif)
 
@@ -502,7 +503,10 @@ When using manual configuration (Option 2 above), the file `alerting/config.json
   "host_overrides": [],
 
   "_comment_sources": "Optional list of datastore sources (cloud + local PBS). Leave empty [] to use the top-level api_base as a single implicit remote_backups source.",
-  "sources": []
+  "sources": [],
+
+  "_comment_sync_links": "Optional declarative push-sync links between a source datastore (typically a local PBS) and a target datastore (typically remote-backups.com). See docs/sync_links.md.",
+  "sync_links": []
 }
 ```
 
@@ -559,6 +563,7 @@ Supported manual schedule types are `daily`, `weekly`, and `interval`.
 | `status_feed.default_host` | Global fallback host used for status-feed matching (e.g. `dus1-1.pbs-host.de`). Empty means no match unless `host_overrides` resolves one. Max 253 chars |
 | `host_overrides` | List of `{datastore_id, namespace, host}` entries overriding the host used for status-feed matching. Empty `namespace` applies to the whole datastore; the most specific match wins. Entries must be unique per `(datastore_id, namespace)` pair. Configurable via the Web UI **Status Feed** settings tab |
 | `sources` | Optional list of datastore sources (`type: "remote_backups"` or `"pbs"`). Leave empty `[]` to use the top-level `api_base` as an implicit cloud source. Configurable via **Settings → Sources** — see [docs/pbs_source.md](docs/pbs_source.md) |
+| `sync_links` | Optional declarative push-sync links between a source datastore (typically a local PBS) and a target datastore (typically a `remote-backups.com` cloud datastore). Each entry pins a push schedule, grace window, group filter, and optional PBS `/config/sync` job reference. Configurable via **Settings → Push Links** — see [docs/sync_links.md](docs/sync_links.md) for the full field reference and alert catalogue |
 
 The following can also be set as environment variables (in `.env` or the shell):
 
@@ -578,14 +583,14 @@ Each alert type has a **base priority** that determines which severity tier it f
 | Base | Tier | Alert types |
 |------|------|-------------|
 | 5 → critical | default: 5 (urgent) | Storage ≥ crit%, verification failed, all backups gone, API unreachable, heartbeat failed |
-| 4 → warning | default: 4 (high) | GC failed, host offline, missed backup window/interval, replication stale/never synced, immutable disable pending, snapshots unexpectedly removed |
+| 4 → warning | default: 4 (high) | GC failed, host offline, missed backup window/interval, replication stale/never synced, immutable disable pending, snapshots unexpectedly removed, push sync missed, push group missing, push sync failed |
 | 3 (no tier mapping) | stays at 3 (default) | Storage ≥ warn%, GC overdue/never ran, verification overdue/never ran |
 
 When `schedule_learning.downgrade_when_offschedule` is enabled, missed backup window/interval alerts are emitted at priority `3` and temporarily suppressed until the next expected backup time if an off-schedule snapshot was already detected on the same day.
 
 > **Per-alert overrides** (e.g. `"gc_never_ran": 2`) take precedence over both the base priority and the tier defaults. Set a key to `"ignore"` to suppress that alert type entirely, or set it to `null` / omit it to fall back to the tier behaviour.
 
-**Valid per-alert keys:** `gc_failed`, `gc_never_ran`, `gc_overdue`, `verification_failed`, `verification_never_ran`, `verification_overdue`, `storage_warning`, `storage_critical`, `all_backups_gone`, `snapshots_unexpectedly_removed`, `missed_backup_window`, `missed_backup_interval`, `host_offline`, `api_unreachable`, `api_unhealthy`, `monitoring_api_error`, `heartbeat_failed`, `ntfy_delivery_failed`, `immutable_disable_pending`, `replication_never_synced`, `replication_stale`
+**Valid per-alert keys:** `gc_failed`, `gc_never_ran`, `gc_overdue`, `verification_failed`, `verification_never_ran`, `verification_overdue`, `storage_warning`, `storage_critical`, `all_backups_gone`, `snapshots_unexpectedly_removed`, `missed_backup_window`, `missed_backup_interval`, `host_offline`, `api_unreachable`, `api_unhealthy`, `monitoring_api_error`, `heartbeat_failed`, `ntfy_delivery_failed`, `immutable_disable_pending`, `replication_never_synced`, `replication_stale`, `push_sync_missed`, `push_group_missing`, `push_sync_failed`
 
 </details>
 
@@ -671,6 +676,7 @@ PBS_monitor/
 │   ├── alerting_schedule.md
 │   ├── pbs_source.md
 │   ├── release_process.md
+│   ├── sync_links.md
 │   ├── webui_alerting_ui.md
 │   ├── webui_app.md
 │   └── webui_utils.md
@@ -704,6 +710,7 @@ PBS_monitor/
     ├── notification.py             # ntfy notification dispatch
     ├── schedule.py                 # Schedule learning and missed-backup detection
     ├── status_feed.py              # remote-backups.com status feed enrichment
+    ├── sync_links.py               # Push-sync-link evaluation engine (PBS → cloud)
     ├── sources/                    # Source adapters (remote_backups & local PBS)
     │   ├── base.py
     │   ├── pbs.py                  # Local PBS REST API adapter

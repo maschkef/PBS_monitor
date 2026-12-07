@@ -598,10 +598,99 @@ def _config(mock_api_base: str, run_now: int) -> dict:
                 "datastores": [PBS_STORE],
             },
         ],
+        "sync_links": [
+            {
+                "id": "homelab-to-prod",
+                "name": "Homelab PBS → Cloud prod",
+                "enabled": True,
+                "source_datastore_id": PBS_DATASTORE_ID,
+                "source_namespace": "",
+                "target_datastore_id": CLOUD_DS1_ID,
+                "target_namespace": "pbs-mirror",
+                "exclude_namespaces": [],
+                "max_depth": None,
+                "sync_mode": "all",
+                "transfer_last": None,
+                "schedule": {
+                    "kind": "daily",
+                    "timezone": "UTC",
+                    "daily_slots": [{"minute_of_day": 210, "time": "03:30"}],
+                    "weekly_slots": [],
+                    "interval_minutes": None,
+                    "interval_anchor_minute": None,
+                },
+                "source_settle_minutes": 15,
+                "push_grace_minutes": 90,
+                "group_filter": {"backup_types": [], "backup_ids": []},
+                "alert_on_missing_group": True,
+                "remove_vanished": False,
+                "pbs_sync_job_id": "homelab-to-cloud-prod",
+                "created_at": _iso(run_now - 30 * _SECONDS_PER_DAY),
+            },
+        ],
     }
 
 
 # ─── State.json ─────────────────────────────────────────────────────────
+
+def _sync_links_state(run_now: int) -> dict:
+    """Pre-computed runtime state for the seeded ``homelab-to-prod`` sync link.
+
+    The daemon re-evaluates this on every tick, but the seed value makes the UI
+    dashboard render a meaningful Push-Links overview before the first tick —
+    one group ``synced``, one ``pending_push``.
+    """
+    group_vm = _make_group_key("pbs-mirror", "vm", "100")
+    group_ct = _make_group_key("pbs-mirror", "ct", "150")
+    next_push_at = _iso(run_now + 2 * 3600)
+    return {
+        "homelab-to-prod": {
+            "status": "pending",
+            "status_reason": None,
+            "evaluated_at": _iso(run_now - 5 * 60),
+            "baseline_at": _iso(run_now - 30 * _SECONDS_PER_DAY),
+            "next_push_at": next_push_at,
+            "cap_warnings": [],
+            "pbs_task_status": {
+                "running": False,
+                "last_status": "OK",
+                "endtime": _iso(run_now - 20 * 3600),
+            },
+            "groups": {
+                group_vm: {
+                    "target_group_key": group_vm,
+                    "source_namespace": "",
+                    "target_namespace": "pbs-mirror",
+                    "backup_type": "vm",
+                    "backup_id": "100",
+                    "display_name": "nas-vm",
+                    "status": "synced",
+                    "source_last_backup_at": _iso(run_now - 7200),
+                    "target_last_backup_at": _iso(run_now - 6900),
+                    "next_push_at": None,
+                    "due_at": None,
+                    "pending_backup_times": [],
+                    "missing_backup_times": [],
+                },
+                group_ct: {
+                    "target_group_key": group_ct,
+                    "source_namespace": "",
+                    "target_namespace": "pbs-mirror",
+                    "backup_type": "ct",
+                    "backup_id": "150",
+                    "display_name": "home-assistant",
+                    "status": "pending_push",
+                    "source_last_backup_at": _iso(run_now - 10800),
+                    "target_last_backup_at": _iso(run_now - 10800 - _SECONDS_PER_DAY),
+                    "next_push_at": next_push_at,
+                    "due_at": _iso(run_now + 2 * 3600 + 90 * 60),
+                    "pending_backup_times": [run_now - 10800],
+                    "missing_backup_times": [],
+                },
+            },
+        },
+    }
+
 
 def _state(run_now: int) -> dict:
     datastores = {
@@ -631,6 +720,7 @@ def _state(run_now: int) -> dict:
                 "title": f"Storage High Usage: {CLOUD_DS2_NAME}",
             },
         },
+        "sync_links": _sync_links_state(run_now),
     }
 
 

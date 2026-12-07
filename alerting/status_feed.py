@@ -39,6 +39,9 @@ DATASTORE_ALERT_TITLES: frozenset[str] = frozenset({
     "Snapshots Unexpectedly Removed",
     "All Backups Gone",
     "Host Offline",
+    "Push Sync Missed",
+    "Push Group Missing",
+    "Push Sync Failed",
 })
 
 ENRICHABLE_TITLES: frozenset[str] = GLOBAL_ALERT_TITLES | DATASTORE_ALERT_TITLES
@@ -371,9 +374,17 @@ def enrich_alert(
         if title in GLOBAL_ALERT_TITLES:
             host = None
         else:
+            # Guard against enriching alerts whose target is a local PBS
+            # datastore: ``default_host`` from ``status_feed`` otherwise glues
+            # unrelated ``remote-backups.com`` incidents onto a local
+            # ``PBS → PBS`` alert, which is misleading and user-confusing.
+            ds_id = getattr(alert, "datastore_id", "") or ""
+            source_type = getattr(alert, "source_type", None)
+            if ds_id.startswith("pbs:") or source_type == "pbs":
+                return
             host = resolve_host_for_alert(
                 config,
-                datastore_id=getattr(alert, "datastore_id", None),
+                datastore_id=ds_id or None,
                 namespace=getattr(alert, "namespace", None),
             )
             if not host:

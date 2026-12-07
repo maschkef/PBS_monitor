@@ -778,7 +778,7 @@
             </div>`;
         }
 
-        function renderGroupRuleEditor(dsId, group) {
+        function renderGroupRuleEditor(dsId, group, syncGroup) {
             const domId = makeGroupDomId(dsId, group);
             const configured = group.group_rule || {};
             const effective = group.effective_schedule || {};
@@ -803,13 +803,42 @@
                     : '');
             const timezoneValue = configured.timezone || effective.timezone || 'local';
             const isExpanded = group.group_alert_count > 0;
-            const compactSummary = [
+            const syncStatus = syncGroup ? (syncGroup.status || '') : '';
+            const syncStatusCls = SYNC_GROUP_STATUS_CLASS[syncStatus] || 'missing';
+            const syncStatusLabel = SYNC_GROUP_STATUS_LABELS[syncStatus] || syncStatus;
+            const compactSummaryItems = [
                 { label: 'Effective', value: effectiveText },
                 { label: 'Configured', value: configuredText },
                 { label: 'Learned', value: learnedText },
                 { label: 'Last Backup', value: formatDate(group.last_backup_at) },
-                { label: 'Next Backup', value: group.next_expected_at ? formatDate(group.next_expected_at) : '—' },
-            ].map(item => `<div class="learned-group-compact-item"><div class="learned-group-compact-label">${item.label}</div><div class="learned-group-compact-value">${escHtml(item.value)}</div></div>`).join('');
+            ];
+            if (syncGroup) {
+                compactSummaryItems.push({
+                    label: 'Sync status',
+                    html: `<span class="sync-status-pill ${syncStatusCls}">${escHtml(syncStatusLabel)}</span>`,
+                });
+                compactSummaryItems.push({
+                    label: 'Source last',
+                    value: syncGroup.source_last_backup_at ? formatDate(syncGroup.source_last_backup_at) : '—',
+                });
+                compactSummaryItems.push({
+                    label: 'Target last',
+                    value: syncGroup.target_last_backup_at ? formatDate(syncGroup.target_last_backup_at) : '—',
+                });
+                compactSummaryItems.push({
+                    label: 'Next push',
+                    value: syncGroup.next_push_at ? formatDate(syncGroup.next_push_at) : '—',
+                });
+            } else {
+                compactSummaryItems.push({
+                    label: 'Next Backup',
+                    value: group.next_expected_at ? formatDate(group.next_expected_at) : '—',
+                });
+            }
+            const compactSummary = compactSummaryItems.map(item => {
+                const inner = item.html != null ? item.html : escHtml(item.value);
+                return `<div class="learned-group-compact-item"><div class="learned-group-compact-label">${item.label}</div><div class="learned-group-compact-value">${inner}</div></div>`;
+            }).join('');
 
             return `<details class="learned-group" ${isExpanded ? 'open' : ''}>
                 <summary>
@@ -1252,10 +1281,18 @@
             </details>`;
         }
 
-        function renderAlertingSection(dsId, alerting) {
+        function renderAlertingSection(dsId, alerting, syncInfo) {
             const alerts = alerting.alerts || [];
             const schedule = alerting.schedule_learning || {};
             const groups = schedule.groups || [];
+            const syncByKey = (syncInfo && syncInfo.groups_by_key) || {};
+            const groupsHtml = groups.length
+                ? groups.map(group => renderGroupRuleEditor(dsId, group, syncByKey[group.rule_key] || null)).join('')
+                : '';
+            const existingKeys = new Set(groups.map(g => g.rule_key));
+            const ghostRowsHtml = Object.entries(syncByKey)
+                .filter(([key, g]) => !existingKeys.has(key) && g.status && g.status !== 'synced')
+                .map(([_key, g]) => renderSyncGhostRow(g)).join('');
             return `<div class="section">
                 <div class="section-title">Visual Alerting</div>
                 <div class="alert-summary-grid">
@@ -1285,10 +1322,29 @@
                 ${alerts.length
                     ? `<div class="alert-list">${alerts.map(renderAlertItem).join('')}</div>`
                     : '<div class="soft-note" style="margin-bottom:0.9rem;">No active alerts for this datastore.</div>'}
-                ${groups.length
-                    ? `<div class="learned-group-list">${groups.map(group => renderGroupRuleEditor(dsId, group)).join('')}</div>`
+                ${(groupsHtml || ghostRowsHtml)
+                    ? `<div class="learned-group-list">${groupsHtml}${ghostRowsHtml}</div>`
                     : '<div class="soft-note">No backup groups available for schedule configuration yet.</div>'}
                 ${renderIgnoredGroups(dsId, alerting.ignored_groups)}
+            </div>`;
+        }
+
+        function renderSyncGhostRow(g) {
+            const statusCls = SYNC_GROUP_STATUS_CLASS[g.status] || 'missing';
+            const statusLabel = SYNC_GROUP_STATUS_LABELS[g.status] || (g.status || '—');
+            const label = g.display_name || `${g.backup_type || '?'}/${g.backup_id || '?'}`;
+            const srcTs = g.source_last_backup_at ? formatDate(g.source_last_backup_at) : '—';
+            const tgtTs = g.target_last_backup_at ? formatDate(g.target_last_backup_at) : '—';
+            return `<div class="learned-group" style="opacity:0.92;">
+                <div class="browser-summary-line">
+                    <span class="learned-group-title">${escHtml(label)} <span class="browser-pill">managed by ${escHtml(g.link_name || g.managed_by_link_id || '')}</span></span>
+                    <span class="sync-status-pill ${statusCls}">${escHtml(statusLabel)}</span>
+                </div>
+                <div class="sync-group-status-row" style="display:flex;flex-wrap:wrap;gap:0.9rem;margin-top:0.4rem;font-size:0.78rem;color:var(--text-dim);">
+                    <span>namespace ${escHtml(g.target_namespace || 'root')}</span>
+                    <span>Source last: ${escHtml(srcTs)}</span>
+                    <span>Target last: ${escHtml(tgtTs)}</span>
+                </div>
             </div>`;
         }
 
@@ -1315,6 +1371,59 @@
             return `<span class="source-badge ${badgeClass}" role="img" title="${escHtml(tooltip)}" aria-label="${escHtml(tooltip)}">${icon}</span>`;
         }
 
+        function _pushBadgeSeverity(links) {
+            // Worst status across a role's link list → '', 'warn', 'error'.
+            let severity = '';
+            for (const l of links) {
+                const st = l.status;
+                if (st === 'broken_reference' || st === 'behind') return 'error';
+                if (st === 'paused_source_unavailable' || st === 'paused_target_unavailable' || st === 'disabled' || st === 'pending') {
+                    severity = 'warn';
+                }
+            }
+            return severity;
+        }
+
+        function renderPushBadges(ds) {
+            const info = ds && ds.sync_info;
+            if (!info) return '';
+            const srcLinks = Array.isArray(info.as_source_links) ? info.as_source_links : [];
+            const tgtLinks = Array.isArray(info.as_target_links) ? info.as_target_links : [];
+            if (!srcLinks.length && !tgtLinks.length) return '';
+            const srcSev = _pushBadgeSeverity(srcLinks);
+            const tgtSev = _pushBadgeSeverity(tgtLinks);
+            const srcTip = srcLinks.map(l => `${l.name || l.link_id} (${l.status})`).join('\n');
+            const tgtTip = tgtLinks.map(l => `${l.name || l.link_id} (${l.status})`).join('\n');
+            const parts = [];
+            if (srcLinks.length) {
+                parts.push(`<span class="badge push-source ${srcSev}" title="${escHtml('Push source for:\n' + srcTip)}">Push → ${srcLinks.length}</span>`);
+            }
+            if (tgtLinks.length) {
+                parts.push(`<span class="badge push-target ${tgtSev}" title="${escHtml('Push target for:\n' + tgtTip)}">Push ← ${tgtLinks.length}</span>`);
+            }
+            return parts.join('');
+        }
+
+        function renderLinkStatusBanner(ds) {
+            const info = ds && ds.sync_info;
+            if (!info) return '';
+            const all = [...(info.as_source_links || []), ...(info.as_target_links || [])];
+            if (!all.length) return '';
+            const broken = all.filter(l => l.status === 'broken_reference' || l.status === 'behind');
+            const paused = all.filter(l => l.status === 'paused_source_unavailable' || l.status === 'paused_target_unavailable');
+            if (!broken.length && !paused.length) return '';
+            const items = [];
+            if (broken.length) {
+                const names = broken.map(l => l.name || l.link_id).join(', ');
+                items.push(`<div class="sync-link-banner error">Push links with issues: <strong>${escHtml(names)}</strong>. Check the Push Links tab.</div>`);
+            }
+            if (paused.length) {
+                const names = paused.map(l => l.name || l.link_id).join(', ');
+                items.push(`<div class="sync-link-banner">Push links paused: <strong>${escHtml(names)}</strong>. One side is currently unreachable.</div>`);
+            }
+            return items.join('');
+        }
+
         function renderDatastore(ds) {
             const m = ds.metrics;
             const pct = m.used_percent;
@@ -1333,13 +1442,16 @@
                     </div>`
                     : '',
                 openUsageHistoryPanels.has(ds.id) ? renderUsageHistoryPanel(ds.id) : '',
-                openAlertingPanels.has(ds.id) ? renderAlertingSection(ds.id, alerting) : '',
+                openAlertingPanels.has(ds.id) ? renderAlertingSection(ds.id, alerting, ds.sync_info) : '',
             ].filter(Boolean).join('');
 
             const issuesHtml = ds.issues.map(i => {
                 const cls = ds.health === 'critical' ? 'critical' : 'warning';
                 return `<span class="issue-badge ${cls}">${escHtml(i)}</span>`;
             }).join('');
+
+            const pushBadgesHtml = renderPushBadges(ds);
+            const linkBannerHtml = renderLinkStatusBanner(ds);
 
             return `
             <div class="ds-card health-${ds.health}">
@@ -1349,6 +1461,7 @@
                             <span class="health-dot ${ds.health}"></span>
                             ${escHtml(ds.name)}
                             ${renderSourceBadge(ds)}
+                            ${pushBadgesHtml}
                         </div>
                         <div class="ds-id">${escHtml(ds.id)} · ${ds.size_gb} GB${ds.created_at ? ` · Created ${formatDate(ds.created_at)}` : ''}</div>
                     </div>
@@ -1361,6 +1474,7 @@
                     </div>
                 </div>
                 <div class="ds-body">
+                    ${linkBannerHtml}
                     <div class="ds-grid">
                         <!-- Storage -->
                         <div class="section">
@@ -2142,6 +2256,12 @@
         let _sourcesDirty = false;
         let _sourcesReadOnly = false;
 
+        let _syncLinks = [];
+        let _syncLinksDirty = false;
+        let _syncLinksReadOnly = false;
+        let _lastSyncLinksPreview = null;
+        let _syncLinksAutoLoaded = false;
+
         async function openLogModal() {
             openModal('logModal');
             document.getElementById('logModalCount').textContent = 'Loading…';
@@ -2271,6 +2391,7 @@
                     'replication_stale','replication_never_synced','immutable_disable_pending',
                     'host_offline','api_unreachable','api_unhealthy','monitoring_api_error',
                     'heartbeat_failed','ntfy_delivery_failed',
+                    'push_sync_missed','push_group_missing','push_sync_failed',
                 ].forEach(key => {
                     const el = document.getElementById('cfg-prio-alert-' + key);
                     if (el) el.value = (perAlert[key] != null) ? String(perAlert[key]) : '';
@@ -2334,6 +2455,12 @@
 
                 renderSources(c.sources || [], res.source_env_status || {}, res.read_only);
                 _sourcesDirty = false;
+
+                renderSyncLinks(c.sync_links || [], res.read_only);
+                _syncLinksDirty = false;
+                _syncLinksAutoLoaded = false;
+                _lastSyncLinksPreview = null;
+                renderSyncLinksOverview(null);
 
                 updatePerAlertDefaultLabels();
                 setSettingsMsg('');
@@ -2401,6 +2528,7 @@
                     root.querySelector('.src-verify_tls').checked = source.verify_tls !== false;
                     root.querySelector('.src-fingerprint').value = source.fingerprint || '';
                     root.querySelector('.src-datastores').value = (source.datastores || []).join(', ');
+                    root.querySelector('.src-timezone').value = source.timezone || '';
                 }
             } else {
                 root.querySelector('.src-api_key_env').value = 'API_KEY';
@@ -2463,12 +2591,35 @@
             if (_sourcesReadOnly) return;
             const root = btn.closest('.source-editor');
             const id = root.querySelector('.src-id').value.trim() || 'this source';
-            if (!confirm(`Remove source '${id}'?`)) return;
+            // Warn if any configured push link references datastores from this source.
+            const linkRefs = _syncLinks
+                .filter(l => _syncLinkReferencesSource(l, id))
+                .map(l => l.name || l.id);
+            let warning = '';
+            if (linkRefs.length) {
+                warning = `\n\n⚠ The following push links reference datastores from this source and will become broken references:\n  • ${linkRefs.join('\n  • ')}`;
+            }
+            if (!confirm(`Remove source '${id}'?${warning}`)) return;
             root.remove();
             _sourcesDirty = true;
             const list = document.getElementById('sourcesList');
             const empty = document.getElementById('sourcesEmpty');
             if (empty && !list.children.length) empty.style.display = 'block';
+        }
+
+        function _syncLinkReferencesSource(link, sourceId) {
+            // A datastore ID originates from a source when its source_id matches
+            // (currentDatastores carries source_id); use currentDatastores to
+            // resolve both source_datastore_id and target_datastore_id.
+            if (!link || !sourceId) return false;
+            const bySource = new Set(
+                (currentDatastores || [])
+                    .filter(ds => String(ds.source_id || '') === String(sourceId))
+                    .map(ds => String(ds.id || ''))
+            );
+            const src = String(link.source_datastore_id || '');
+            const tgt = String(link.target_datastore_id || '');
+            return bySource.has(src) || bySource.has(tgt);
         }
 
         function _collectSingleSource(row, index) {
@@ -2511,9 +2662,11 @@
                     throw new Error(`Source '${id}': TLS verification disabled requires a fingerprint.`);
                 }
                 const datastores = datastoresRaw.split(',').map(s => s.trim()).filter(Boolean);
+                const timezone = row.querySelector('.src-timezone').value.trim();
                 const obj = { id, type, base_url, node, token_env, verify_tls, datastores };
                 if (label) obj.label = label;
                 if (fingerprint) obj.fingerprint = fingerprint;
+                if (timezone) obj.timezone = timezone;
                 return obj;
             }
             throw new Error(`Source '${id}': unsupported type '${type}'.`);
@@ -2541,6 +2694,656 @@
             } catch (_) {
                 throw new Error(`${label} must be a valid http(s) URL without credentials.`);
             }
+        }
+
+        // ── Push Links editor (Phase 5) ────────────────────────────────────────
+        const SYNC_LINK_SCHEDULE_KINDS = ['daily', 'weekly', 'interval'];
+        const SYNC_LINK_STATUS_LABELS = {
+            ok: 'OK',
+            pending: 'Pending',
+            behind: 'Behind',
+            paused_source_unavailable: 'Paused (source unavailable)',
+            paused_target_unavailable: 'Paused (target unavailable)',
+            broken_reference: 'Broken reference',
+            disabled: 'Disabled',
+        };
+        const SYNC_LINK_STATUS_CLASS = {
+            ok: 'ok',
+            pending: 'pending-push',
+            behind: 'behind',
+            paused_source_unavailable: 'paused',
+            paused_target_unavailable: 'paused',
+            broken_reference: 'broken_reference',
+            disabled: 'disabled',
+        };
+        const SYNC_GROUP_STATUS_LABELS = {
+            synced: 'Synced',
+            pending_push: 'Pending push',
+            behind: 'Behind',
+            missing_group: 'Missing',
+        };
+        const SYNC_GROUP_STATUS_CLASS = {
+            synced: 'synced',
+            pending_push: 'pending-push',
+            behind: 'behind',
+            missing_group: 'missing',
+        };
+
+        function _datastoreOptions(selectedId) {
+            const items = (currentDatastores || []).map(ds => {
+                const id = String(ds.id ?? '');
+                const name = ds.name || id;
+                const label = name && name !== id ? `${name} (${id})` : id;
+                const sel = id === String(selectedId || '') ? ' selected' : '';
+                return `<option value="${escHtml(id)}"${sel}>${escHtml(label)}</option>`;
+            }).join('');
+            const placeholderSel = !selectedId ? ' selected' : '';
+            return `<option value=""${placeholderSel} disabled>— Select datastore —</option>${items}`;
+        }
+
+        function _syncLinkDatastoreType(dsId) {
+            if (!dsId) return '';
+            const ds = (currentDatastores || []).find(d => String(d.id ?? '') === String(dsId));
+            return ds ? (ds.source_type || '') : '';
+        }
+
+        function _syncLinkTargetImmutable(dsId) {
+            if (!dsId) return false;
+            const ds = (currentDatastores || []).find(d => String(d.id ?? '') === String(dsId));
+            return !!(ds && ds.immutable_backup && ds.immutable_backup.enabled);
+        }
+
+        function renderSyncLinks(links, readOnly) {
+            _syncLinks = Array.isArray(links) ? links : [];
+            _syncLinksReadOnly = !!readOnly;
+            const list = document.getElementById('syncLinksList');
+            if (!list) return;
+            list.innerHTML = '';
+            _syncLinks.forEach(link => list.appendChild(createSyncLinkEditor(link, false)));
+            const empty = document.getElementById('syncLinksEmpty');
+            if (empty) empty.style.display = _syncLinks.length ? 'none' : 'block';
+            const addBtn = document.getElementById('addSyncLinkBtn');
+            if (addBtn) addBtn.disabled = _syncLinksReadOnly;
+            const refreshBtn = document.getElementById('syncLinksRefreshBtn');
+            if (refreshBtn) refreshBtn.disabled = false;
+        }
+
+        function _syncLinkWeeklyToInput(slots) {
+            if (!Array.isArray(slots) || !slots.length) return '';
+            return slots.map(s => {
+                const name = s.weekday_name
+                    || ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'][s.weekday] || '';
+                const time = s.time
+                    || (typeof s.minute_of_day === 'number'
+                        ? `${String(Math.floor(s.minute_of_day/60)).padStart(2,'0')}:${String(s.minute_of_day%60).padStart(2,'0')}`
+                        : '');
+                return `${name} ${time}`.trim();
+            }).filter(Boolean).join(', ');
+        }
+
+        function _syncLinkDailyToInput(slots) {
+            if (!Array.isArray(slots) || !slots.length) return '';
+            return slots.map(s => {
+                if (s.time) return s.time;
+                if (typeof s.minute_of_day === 'number') {
+                    return `${String(Math.floor(s.minute_of_day/60)).padStart(2,'0')}:${String(s.minute_of_day%60).padStart(2,'0')}`;
+                }
+                return '';
+            }).filter(Boolean).join(', ');
+        }
+
+        function createSyncLinkEditor(link, isNew) {
+            const root = document.createElement('div');
+            root.className = 'source-editor sync-link-editor';
+            const persistedId = (link && link.id) || '';
+            root.dataset.linkId = persistedId || 'new';
+
+            const l = link || {};
+            const schedule = l.schedule || {};
+            const scheduleKind = SYNC_LINK_SCHEDULE_KINDS.includes(schedule.kind) ? schedule.kind : 'daily';
+            const dailyText = _syncLinkDailyToInput(schedule.daily_slots);
+            const weeklyText = _syncLinkWeeklyToInput(schedule.weekly_slots);
+            const intervalMinutes = schedule.interval_minutes || '';
+            const intervalAnchor = schedule.interval_anchor_minute != null
+                ? `${String(Math.floor(schedule.interval_anchor_minute/60)).padStart(2,'0')}:${String(schedule.interval_anchor_minute%60).padStart(2,'0')}`
+                : '';
+            const timezone = schedule.timezone || 'local';
+            const includeFilter = ((l.group_filter || {}).include || []).join('\n');
+            const excludeFilter = ((l.group_filter || {}).exclude || []).join('\n');
+            const excludeNs = Array.isArray(l.exclude_namespaces) ? l.exclude_namespaces.join(', ') : '';
+            const nameVal = l.name || '';
+            const enabled = l.enabled !== false;
+            const sourceId = l.source_datastore_id || '';
+            const targetId = l.target_datastore_id || '';
+            const srcNs = l.source_namespace || '';
+            const tgtNs = l.target_namespace || '';
+            const syncMode = l.sync_mode === 'latest' ? 'latest' : 'all';
+            const transferLast = l.transfer_last || '';
+            const maxDepth = (l.max_depth != null) ? String(l.max_depth) : '';
+            const settle = (l.source_settle_minutes != null) ? l.source_settle_minutes : 20;
+            const grace = (l.push_grace_minutes != null) ? l.push_grace_minutes : 90;
+            const alertMissing = l.alert_on_missing_group !== false;
+            const removeVanished = !!l.remove_vanished;
+            const pbsJob = l.pbs_sync_job_id || '';
+
+            root.innerHTML = `
+                <div class="source-editor-header">
+                    <span class="source-id">${escHtml(persistedId || '(new push link)')}</span>
+                    <span class="source-type-badge" style="background:var(--blue-bg);color:var(--blue);">Push</span>
+                    <label style="display:flex;align-items:center;gap:0.3rem;font-size:0.78rem;margin-left:0.6rem;">
+                        <input type="checkbox" class="sl-enabled" ${enabled ? 'checked' : ''}> Enabled
+                    </label>
+                    <span style="flex:1;"></span>
+                    <button type="button" class="btn btn-secondary source-delete-btn" style="font-size:0.78rem;padding:0.3rem 0.65rem">Remove</button>
+                </div>
+                <fieldset class="source-fieldset" style="border:none;padding:0;margin:0;">
+                    <div class="sync-link-grid">
+                        <div class="form-group">
+                            <label>Link ID</label>
+                            <input type="text" class="sl-id" value="${escHtml(persistedId)}" ${isNew ? '' : 'readonly'} placeholder="dus1-push" title="Lower-case letters, numbers, dashes. Cannot be changed after saving.">
+                        </div>
+                        <div class="form-group">
+                            <label>Display Name</label>
+                            <input type="text" class="sl-name" value="${escHtml(nameVal)}" placeholder="dus1 → cloud push">
+                        </div>
+                        <div class="form-group">
+                            <label>PBS Sync Job ID <span style="color:var(--text-dim);font-weight:400">(optional)</span></label>
+                            <input type="text" class="sl-pbs-job" value="${escHtml(pbsJob)}" placeholder="s-abcdef12">
+                        </div>
+                    </div>
+
+                    <p class="sync-link-section-title">Source</p>
+                    <div class="sync-link-grid">
+                        <div class="form-group">
+                            <label>Source datastore</label>
+                            <select class="sl-source-ds">${_datastoreOptions(sourceId)}</select>
+                        </div>
+                        <div class="form-group">
+                            <label>Source namespace <span style="color:var(--text-dim);font-weight:400">(blank = root)</span></label>
+                            <input type="text" class="sl-source-ns" value="${escHtml(srcNs)}" placeholder="">
+                        </div>
+                        <div class="form-group">
+                            <label>Max depth <span style="color:var(--text-dim);font-weight:400">(0–7, blank = all)</span></label>
+                            <input type="number" class="sl-max-depth" min="0" max="7" step="1" value="${escHtml(maxDepth)}">
+                        </div>
+                        <div class="form-group" style="grid-column:1 / -1;">
+                            <label>Exclude namespaces <span style="color:var(--text-dim);font-weight:400">(comma-separated)</span></label>
+                            <input type="text" class="sl-exclude-ns" value="${escHtml(excludeNs)}" placeholder="legacy, scratch/tmp">
+                        </div>
+                    </div>
+
+                    <p class="sync-link-section-title">Target</p>
+                    <div class="sync-link-grid">
+                        <div class="form-group">
+                            <label>Target datastore</label>
+                            <select class="sl-target-ds">${_datastoreOptions(targetId)}</select>
+                        </div>
+                        <div class="form-group">
+                            <label>Target namespace <span style="color:var(--text-dim);font-weight:400">(blank = root)</span></label>
+                            <input type="text" class="sl-target-ns" value="${escHtml(tgtNs)}" placeholder="">
+                        </div>
+                    </div>
+                    <div class="sync-link-immutable-warning" style="display:none;"></div>
+
+                    <p class="sync-link-section-title">Mode</p>
+                    <div class="sync-link-grid">
+                        <div class="form-group">
+                            <label>Sync mode</label>
+                            <select class="sl-sync-mode">
+                                <option value="all" ${syncMode === 'all' ? 'selected' : ''}>all snapshots</option>
+                                <option value="latest" ${syncMode === 'latest' ? 'selected' : ''}>latest only</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label>Transfer last <span style="color:var(--text-dim);font-weight:400">(blank = unlimited)</span></label>
+                            <input type="number" class="sl-transfer-last" min="1" step="1" value="${escHtml(transferLast)}">
+                        </div>
+                        <div class="form-group">
+                            <label>Remove vanished</label>
+                            <label style="display:flex;align-items:center;gap:0.4rem;"><input type="checkbox" class="sl-remove-vanished" ${removeVanished ? 'checked' : ''}> delete snapshots on target that are gone on source</label>
+                        </div>
+                    </div>
+
+                    <p class="sync-link-section-title">Schedule</p>
+                    <div class="sync-link-grid">
+                        <div class="form-group">
+                            <label>Schedule kind</label>
+                            <select class="sl-sched-kind">
+                                <option value="daily" ${scheduleKind === 'daily' ? 'selected' : ''}>daily</option>
+                                <option value="weekly" ${scheduleKind === 'weekly' ? 'selected' : ''}>weekly</option>
+                                <option value="interval" ${scheduleKind === 'interval' ? 'selected' : ''}>interval</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label>Timezone</label>
+                            <input type="text" class="sl-sched-tz" value="${escHtml(timezone)}" placeholder="local or e.g. Europe/Berlin">
+                        </div>
+                        <div class="form-group">
+                            <label>Daily slots <span style="color:var(--text-dim);font-weight:400">(HH:MM, comma-separated)</span></label>
+                            <input type="text" class="sl-sched-daily" value="${escHtml(dailyText)}" placeholder="04:30, 16:30">
+                        </div>
+                        <div class="form-group">
+                            <label>Weekly slots <span style="color:var(--text-dim);font-weight:400">(Mon 02:00, Fri 02:00 …)</span></label>
+                            <input type="text" class="sl-sched-weekly" value="${escHtml(weeklyText)}" placeholder="Mon 02:00, Fri 02:00">
+                        </div>
+                        <div class="form-group">
+                            <label>Interval minutes</label>
+                            <input type="number" class="sl-sched-interval" min="1" step="1" value="${escHtml(intervalMinutes)}">
+                        </div>
+                        <div class="form-group">
+                            <label>Interval anchor <span style="color:var(--text-dim);font-weight:400">(HH:MM, optional)</span></label>
+                            <input type="text" class="sl-sched-interval-anchor" value="${escHtml(intervalAnchor)}" placeholder="06:00">
+                        </div>
+                    </div>
+
+                    <p class="sync-link-section-title">Timing</p>
+                    <div class="sync-link-grid">
+                        <div class="form-group">
+                            <label>Source settle minutes</label>
+                            <input type="number" class="sl-settle" min="0" step="1" value="${escHtml(settle)}" title="Grace window after the source backup time to let the local run finish before expecting a push.">
+                        </div>
+                        <div class="form-group">
+                            <label>Push grace minutes</label>
+                            <input type="number" class="sl-grace" min="1" step="1" value="${escHtml(grace)}" title="How long after the scheduled push slot before the group is flagged as missed.">
+                        </div>
+                    </div>
+
+                    <p class="sync-link-section-title">Group filter <span style="color:var(--text-dim);font-weight:400">(one entry per line, prefix type:, group:, or regex:)</span></p>
+                    <div class="sync-link-grid">
+                        <div class="form-group">
+                            <label>Include</label>
+                            <textarea class="sl-filter-include" rows="3" placeholder="type:vm&#10;group:vm/100&#10;regex:^host/web-.*">${escHtml(includeFilter)}</textarea>
+                        </div>
+                        <div class="form-group">
+                            <label>Exclude</label>
+                            <textarea class="sl-filter-exclude" rows="3" placeholder="type:host&#10;group:ct/999">${escHtml(excludeFilter)}</textarea>
+                        </div>
+                    </div>
+
+                    <p class="sync-link-section-title">Flags</p>
+                    <div class="sync-link-grid">
+                        <div class="form-group">
+                            <label>Alert on missing group</label>
+                            <label style="display:flex;align-items:center;gap:0.4rem;"><input type="checkbox" class="sl-alert-missing" ${alertMissing ? 'checked' : ''}> raise an alert if a target-only group has no local counterpart</label>
+                        </div>
+                    </div>
+
+                    <details class="sync-link-status-detail" style="margin-top:0.9rem;">
+                        <summary style="cursor:pointer;font-size:0.82rem;color:var(--text-dim);">Live status</summary>
+                        <div class="sync-link-status"><div class="soft-note" style="margin-top:0.6rem;">Save to refresh status.</div></div>
+                    </details>
+                </fieldset>
+            `;
+
+            const delBtn = root.querySelector('.source-delete-btn');
+            delBtn.addEventListener('click', () => removeSyncLinkCard(delBtn));
+
+            root.querySelectorAll('input, select, textarea').forEach(el => {
+                el.addEventListener('input', () => { _syncLinksDirty = true; _refreshSyncLinkImmutableWarning(root); });
+                el.addEventListener('change', () => { _syncLinksDirty = true; _refreshSyncLinkImmutableWarning(root); });
+            });
+
+            if (_syncLinksReadOnly) {
+                root.querySelector('.source-fieldset').disabled = true;
+                delBtn.disabled = true;
+            }
+
+            _refreshSyncLinkImmutableWarning(root);
+            return root;
+        }
+
+        function _refreshSyncLinkImmutableWarning(root) {
+            const warn = root.querySelector('.sync-link-immutable-warning');
+            if (!warn) return;
+            const targetId = root.querySelector('.sl-target-ds').value;
+            const removeVanished = root.querySelector('.sl-remove-vanished').checked;
+            if (removeVanished && _syncLinkTargetImmutable(targetId)) {
+                warn.className = 'sync-link-warning';
+                warn.style.display = '';
+                warn.textContent = '⚠ Target has immutable backups enabled. "Remove vanished" will likely fail against immutable snapshots — the push will keep reporting failures until you turn it off or disable immutability.';
+            } else {
+                warn.style.display = 'none';
+                warn.textContent = '';
+            }
+        }
+
+        function addSyncLink() {
+            if (_syncLinksReadOnly) return;
+            const list = document.getElementById('syncLinksList');
+            if (!list) return;
+            const defaultLink = {
+                id: '',
+                name: '',
+                enabled: true,
+                source_datastore_id: '',
+                target_datastore_id: '',
+                source_namespace: '',
+                target_namespace: '',
+                exclude_namespaces: [],
+                max_depth: null,
+                sync_mode: 'all',
+                transfer_last: null,
+                source_settle_minutes: 20,
+                push_grace_minutes: 90,
+                schedule: {
+                    kind: 'daily',
+                    timezone: 'local',
+                    daily_slots: [],
+                    weekly_slots: [],
+                    interval_minutes: null,
+                    interval_anchor_minute: null,
+                },
+                group_filter: { include: [], exclude: [] },
+                alert_on_missing_group: true,
+                remove_vanished: false,
+                pbs_sync_job_id: null,
+            };
+            const node = createSyncLinkEditor(defaultLink, true);
+            list.appendChild(node);
+            const empty = document.getElementById('syncLinksEmpty');
+            if (empty) empty.style.display = 'none';
+            _syncLinksDirty = true;
+            const idInput = node.querySelector('.sl-id');
+            if (idInput) idInput.focus();
+        }
+
+        function removeSyncLinkCard(btn) {
+            if (_syncLinksReadOnly) return;
+            const root = btn.closest('.sync-link-editor');
+            if (!root) return;
+            const id = (root.querySelector('.sl-id').value || '').trim() || 'this push link';
+            if (!confirm(`Remove push link '${id}'?`)) return;
+            root.remove();
+            _syncLinksDirty = true;
+            const list = document.getElementById('syncLinksList');
+            const empty = document.getElementById('syncLinksEmpty');
+            if (empty && list && !list.children.length) empty.style.display = 'block';
+        }
+
+        function _collectFilterLines(textarea, label) {
+            const raw = (textarea.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+            raw.forEach(entry => {
+                if (!/^(type:|group:|regex:)/.test(entry)) {
+                    throw new Error(`${label}: '${entry}' must start with 'type:', 'group:' or 'regex:'.`);
+                }
+                if (entry.startsWith('regex:')) {
+                    const pattern = entry.slice(6);
+                    try { new RegExp(pattern); }
+                    catch (_) { throw new Error(`${label}: invalid regex '${pattern}'.`); }
+                }
+            });
+            return raw;
+        }
+
+        function _collectSingleSyncLink(root, index) {
+            const id = (root.querySelector('.sl-id').value || '').trim();
+            const name = (root.querySelector('.sl-name').value || '').trim();
+            if (!id) throw new Error(`Push link ${index + 1}: ID is required.`);
+            if (!/^[a-z0-9][a-z0-9-]*$/.test(id) || id.length > 64) {
+                throw new Error(`Push link '${id}': ID may only contain lower-case letters, numbers and dashes (max 64).`);
+            }
+
+            const sourceDs = (root.querySelector('.sl-source-ds').value || '').trim();
+            const targetDs = (root.querySelector('.sl-target-ds').value || '').trim();
+            if (!sourceDs) throw new Error(`Push link '${id}': source datastore is required.`);
+            if (!targetDs) throw new Error(`Push link '${id}': target datastore is required.`);
+            if (sourceDs === targetDs) throw new Error(`Push link '${id}': source and target datastore must differ.`);
+
+            const sourceNs = (root.querySelector('.sl-source-ns').value || '').trim().replace(/^\/+|\/+$/g, '');
+            const targetNs = (root.querySelector('.sl-target-ns').value || '').trim().replace(/^\/+|\/+$/g, '');
+
+            const excludeNs = (root.querySelector('.sl-exclude-ns').value || '')
+                .split(',').map(s => s.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean);
+
+            const maxDepthRaw = (root.querySelector('.sl-max-depth').value || '').trim();
+            let maxDepth = null;
+            if (maxDepthRaw !== '') {
+                const parsed = parseInt(maxDepthRaw, 10);
+                if (Number.isNaN(parsed) || parsed < 0 || parsed > 7) {
+                    throw new Error(`Push link '${id}': max_depth must be an integer between 0 and 7.`);
+                }
+                maxDepth = parsed;
+            }
+
+            const syncMode = root.querySelector('.sl-sync-mode').value === 'latest' ? 'latest' : 'all';
+            const transferLastRaw = (root.querySelector('.sl-transfer-last').value || '').trim();
+            let transferLast = null;
+            if (transferLastRaw !== '') {
+                const parsed = parseInt(transferLastRaw, 10);
+                if (Number.isNaN(parsed) || parsed < 1) {
+                    throw new Error(`Push link '${id}': transfer_last must be a positive integer.`);
+                }
+                transferLast = parsed;
+            }
+
+            const settleRaw = (root.querySelector('.sl-settle').value || '').trim();
+            let settle = 0;
+            if (settleRaw !== '') {
+                const parsed = parseInt(settleRaw, 10);
+                if (Number.isNaN(parsed) || parsed < 0) {
+                    throw new Error(`Push link '${id}': source_settle_minutes must be ≥ 0.`);
+                }
+                settle = parsed;
+            }
+
+            const graceRaw = (root.querySelector('.sl-grace').value || '').trim();
+            let grace = 90;
+            if (graceRaw !== '') {
+                const parsed = parseInt(graceRaw, 10);
+                if (Number.isNaN(parsed) || parsed < 1) {
+                    throw new Error(`Push link '${id}': push_grace_minutes must be a positive integer.`);
+                }
+                grace = parsed;
+            }
+
+            const schedKind = root.querySelector('.sl-sched-kind').value || 'daily';
+            if (!SYNC_LINK_SCHEDULE_KINDS.includes(schedKind)) {
+                throw new Error(`Push link '${id}': unsupported schedule kind '${schedKind}'.`);
+            }
+            const timezone = (root.querySelector('.sl-sched-tz').value || 'local').trim() || 'local';
+            if (timezone !== 'local') {
+                try { new Intl.DateTimeFormat('en-US', { timeZone: timezone }); }
+                catch (_) { throw new Error(`Push link '${id}': unknown timezone '${timezone}'.`); }
+            }
+
+            const dailyText = root.querySelector('.sl-sched-daily').value || '';
+            const weeklyText = root.querySelector('.sl-sched-weekly').value || '';
+            const dailySlotsRaw = parseDailySlotsInput(dailyText);
+            const weeklySlotsRaw = parseWeeklySlotsInput(weeklyText);
+
+            const intervalRaw = (root.querySelector('.sl-sched-interval').value || '').trim();
+            let intervalMinutes = null;
+            if (intervalRaw !== '') {
+                const parsed = parseInt(intervalRaw, 10);
+                if (Number.isNaN(parsed) || parsed <= 0) {
+                    throw new Error(`Push link '${id}': interval_minutes must be a positive integer.`);
+                }
+                intervalMinutes = parsed;
+            }
+
+            const anchorText = (root.querySelector('.sl-sched-interval-anchor').value || '').trim();
+            let intervalAnchorMinute = null;
+            if (anchorText) {
+                const m = anchorText.match(/^(\d{1,2}):(\d{2})$/);
+                if (!m) throw new Error(`Push link '${id}': interval anchor must be HH:MM.`);
+                const h = Number(m[1]), mm = Number(m[2]);
+                if (h > 23 || mm > 59) throw new Error(`Push link '${id}': invalid interval anchor time.`);
+                intervalAnchorMinute = h * 60 + mm;
+            }
+
+            if (schedKind === 'daily' && dailySlotsRaw.length === 0) {
+                throw new Error(`Push link '${id}': daily schedule needs at least one slot.`);
+            }
+            if (schedKind === 'weekly' && weeklySlotsRaw.length === 0) {
+                throw new Error(`Push link '${id}': weekly schedule needs at least one slot.`);
+            }
+            if (schedKind === 'interval' && !intervalMinutes) {
+                throw new Error(`Push link '${id}': interval schedule needs interval_minutes.`);
+            }
+
+            const include = _collectFilterLines(root.querySelector('.sl-filter-include'), `Push link '${id}' include filter`);
+            const exclude = _collectFilterLines(root.querySelector('.sl-filter-exclude'), `Push link '${id}' exclude filter`);
+
+            const pbsJobRaw = (root.querySelector('.sl-pbs-job').value || '').trim();
+
+            return {
+                id,
+                name: name || id,
+                enabled: root.querySelector('.sl-enabled').checked,
+                source_datastore_id: sourceDs,
+                source_namespace: sourceNs,
+                target_datastore_id: targetDs,
+                target_namespace: targetNs,
+                exclude_namespaces: excludeNs,
+                max_depth: maxDepth,
+                sync_mode: syncMode,
+                transfer_last: transferLast,
+                source_settle_minutes: settle,
+                push_grace_minutes: grace,
+                schedule: {
+                    kind: schedKind,
+                    timezone,
+                    daily_slots: dailySlotsRaw,
+                    weekly_slots: weeklySlotsRaw,
+                    interval_minutes: intervalMinutes,
+                    interval_anchor_minute: intervalAnchorMinute,
+                },
+                group_filter: { include, exclude },
+                alert_on_missing_group: root.querySelector('.sl-alert-missing').checked,
+                remove_vanished: root.querySelector('.sl-remove-vanished').checked,
+                pbs_sync_job_id: pbsJobRaw || null,
+            };
+        }
+
+        function collectSyncLinks() {
+            const rows = document.querySelectorAll('#syncLinksList .sync-link-editor');
+            const out = [];
+            const ids = new Set();
+            rows.forEach((row, idx) => {
+                const entry = _collectSingleSyncLink(row, idx);
+                if (ids.has(entry.id)) throw new Error(`Duplicate push-link ID '${entry.id}'.`);
+                ids.add(entry.id);
+                out.push(entry);
+            });
+            return out;
+        }
+
+        function onSyncLinksTabOpened() {
+            if (_syncLinksAutoLoaded) return;
+            _syncLinksAutoLoaded = true;
+            refreshSyncLinksStatus();
+        }
+
+        async function refreshSyncLinksStatus() {
+            const btn = document.getElementById('syncLinksRefreshBtn');
+            if (btn) { btn.disabled = true; btn.textContent = '⟳ Loading…'; }
+            try {
+                const preview = await fetchJson('/api/alerting/sync-links/preview');
+                _lastSyncLinksPreview = preview;
+                renderSyncLinksOverview(preview);
+                renderSyncLinksDetails(preview);
+            } catch (e) {
+                _lastSyncLinksPreview = null;
+                renderSyncLinksOverview({ error: e.message });
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '⟳ Refresh status'; }
+            }
+        }
+
+        function renderSyncLinksOverview(preview) {
+            const el = document.getElementById('syncLinksOverview');
+            if (!el) return;
+            if (!preview) { el.innerHTML = ''; return; }
+            if (preview.error) {
+                el.innerHTML = `<div class="browser-error" style="margin-bottom:0.6rem;">Preview failed: ${escHtml(preview.error)}</div>`;
+                return;
+            }
+            const links = preview.links || [];
+            if (!links.length) { el.innerHTML = ''; return; }
+            const rows = links.map(l => {
+                const statusCls = SYNC_LINK_STATUS_CLASS[l.status] || 'disabled';
+                const statusLabel = SYNC_LINK_STATUS_LABELS[l.status] || (l.status || '—');
+                const nextPush = l.next_push_at ? formatDate(l.next_push_at) : '—';
+                const groups = Array.isArray(l.groups) ? l.groups : [];
+                const groupSummary = groups.length
+                    ? groups.reduce((acc, g) => { acc[g.status] = (acc[g.status] || 0) + 1; return acc; }, {})
+                    : {};
+                const summaryText = Object.keys(groupSummary).length
+                    ? Object.entries(groupSummary).map(([k,v]) => `${v} ${SYNC_GROUP_STATUS_LABELS[k] || k}`).join(', ')
+                    : '—';
+                const caps = (l.cap_warnings || []).length
+                    ? `<span class="sync-link-overview-hint">${escHtml((l.cap_warnings || []).join('; '))}</span>`
+                    : '';
+                return `<tr>
+                    <td>${escHtml(l.name || l.link_id || '')}</td>
+                    <td>${escHtml(l.source_datastore_id || '')} → ${escHtml(l.target_datastore_id || '')}</td>
+                    <td><span class="sync-status-pill ${statusCls}">${escHtml(statusLabel)}</span></td>
+                    <td>${escHtml(nextPush)}</td>
+                    <td>${escHtml(summaryText)}${caps ? '<br>' + caps : ''}</td>
+                </tr>`;
+            }).join('');
+            el.innerHTML = `<table class="sync-link-overview-table">
+                <thead><tr><th>Link</th><th>Route</th><th>Status</th><th>Next push</th><th>Groups</th></tr></thead>
+                <tbody>${rows}</tbody>
+            </table>`;
+        }
+
+        function renderSyncLinksDetails(preview) {
+            const previewLinks = (preview && preview.links) || [];
+            const byId = {};
+            previewLinks.forEach(l => { if (l.link_id) byId[l.link_id] = l; });
+            document.querySelectorAll('#syncLinksList .sync-link-editor').forEach(root => {
+                const linkId = (root.querySelector('.sl-id').value || '').trim();
+                const detail = root.querySelector('.sync-link-status');
+                if (!detail) return;
+                const data = linkId ? byId[linkId] : null;
+                if (!linkId) { detail.innerHTML = '<div class="soft-note" style="margin-top:0.6rem;">Save to refresh status.</div>'; return; }
+                if (!data) { detail.innerHTML = '<div class="soft-note" style="margin-top:0.6rem;">No status yet — save and refresh.</div>'; return; }
+                detail.innerHTML = _renderSyncLinkStatusBody(data);
+            });
+        }
+
+        function _renderSyncLinkStatusBody(link) {
+            const statusCls = SYNC_LINK_STATUS_CLASS[link.status] || 'disabled';
+            const statusLabel = SYNC_LINK_STATUS_LABELS[link.status] || (link.status || '—');
+            const reason = link.status_reason ? ` <span style="color:var(--text-dim);">(${escHtml(link.status_reason)})</span>` : '';
+            const nextPush = link.next_push_at ? formatDate(link.next_push_at) : '—';
+            const caps = (link.cap_warnings || []).length
+                ? `<div class="sync-link-warning" style="margin-top:0.6rem;">${escHtml((link.cap_warnings || []).join('; '))}</div>`
+                : '';
+            const groups = Array.isArray(link.groups) ? link.groups : [];
+            const groupRows = groups.length
+                ? groups.map(g => {
+                    const gStatusCls = SYNC_GROUP_STATUS_CLASS[g.status] || 'disabled';
+                    const gStatusLabel = SYNC_GROUP_STATUS_LABELS[g.status] || (g.status || '—');
+                    const label = g.display_name || `${g.backup_type || '?'}/${g.backup_id || '?'}`;
+                    const srcTs = g.source_last_backup_at ? formatDate(g.source_last_backup_at) : '—';
+                    const tgtTs = g.target_last_backup_at ? formatDate(g.target_last_backup_at) : '—';
+                    const nextTs = g.next_push_at ? formatDate(g.next_push_at) : '—';
+                    return `<tr>
+                        <td>${escHtml(label)}</td>
+                        <td>${escHtml(g.source_namespace || 'root')} → ${escHtml(g.target_namespace || 'root')}</td>
+                        <td><span class="sync-status-pill ${gStatusCls}">${escHtml(gStatusLabel)}</span></td>
+                        <td>${escHtml(srcTs)}</td>
+                        <td>${escHtml(tgtTs)}</td>
+                        <td>${escHtml(nextTs)}</td>
+                    </tr>`;
+                }).join('')
+                : '';
+            const table = groupRows
+                ? `<table class="sync-link-status-table">
+                    <thead><tr><th>Group</th><th>Namespaces</th><th>Status</th><th>Source last</th><th>Target last</th><th>Next push</th></tr></thead>
+                    <tbody>${groupRows}</tbody>
+                </table>`
+                : '<div class="soft-note" style="margin-top:0.6rem;">No groups observed yet for this link.</div>';
+            return `
+                <div style="margin-top:0.6rem;display:flex;flex-wrap:wrap;gap:0.9rem;align-items:center;">
+                    <span><span class="sync-status-pill ${statusCls}">${escHtml(statusLabel)}</span>${reason}</span>
+                    <span style="color:var(--text-dim);font-size:0.78rem;">Next push: ${escHtml(nextPush)}</span>
+                </div>
+                ${caps}
+                <div style="margin-top:0.6rem;">${table}</div>
+            `;
         }
 
         // On mouseenter, measure the tooltip, pick above/below based on available space, pin with fixed coords.
@@ -2757,6 +3560,16 @@
                     return;
                 }
             }
+            let syncLinksPayload = null;
+            const hadSyncLinksDirty = _syncLinksDirty;
+            if (_syncLinksDirty) {
+                try {
+                    syncLinksPayload = collectSyncLinks();
+                } catch (e) {
+                    setSettingsMsg('Error: ' + e.message, 'error');
+                    return;
+                }
+            }
             const payload = {
                 ntfy_url: document.getElementById('cfg-ntfy_url').value.trim(),
                 ntfy_topic: document.getElementById('cfg-ntfy_topic').value.trim(),
@@ -2793,6 +3606,7 @@
                             'replication_stale','replication_never_synced','immutable_disable_pending',
                             'host_offline','api_unreachable','api_unhealthy','monitoring_api_error',
                             'heartbeat_failed','ntfy_delivery_failed',
+                            'push_sync_missed','push_group_missing','push_sync_failed',
                         ].map(key => {
                             const el = document.getElementById('cfg-prio-alert-' + key);
                             const v = el ? el.value : '';
@@ -2832,6 +3646,7 @@
                 },
                 host_overrides: collectHostOverridesFromTable(),
                 ...(sourcesPayload ? { sources: sourcesPayload } : {}),
+                ...(syncLinksPayload ? { sync_links: syncLinksPayload } : {}),
             };
 
             try {
@@ -2842,7 +3657,7 @@
                 });
                 const data = await res.json();
                 if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-                if (hadSourcesDirty) {
+                if (hadSourcesDirty || hadSyncLinksDirty) {
                     await loadConfig();
                 }
                 setSettingsMsg('✓ Saved.', 'ok');

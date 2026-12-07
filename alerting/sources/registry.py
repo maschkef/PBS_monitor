@@ -152,6 +152,24 @@ def validate_source_entries(
                 raise ValueError(
                     f"sources[{i}].label must be a string if set"
                 )
+            tz = entry.get("timezone")
+            if tz is not None:
+                if not isinstance(tz, str) or not tz.strip():
+                    raise ValueError(
+                        f"sources[{i}].timezone must be a non-empty string "
+                        f"if set"
+                    )
+                tz = tz.strip()
+                if tz != "local":
+                    try:
+                        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+                        ZoneInfo(tz)
+                    except (ZoneInfoNotFoundError, ValueError) as exc:
+                        raise ValueError(
+                            f"sources[{i}].timezone is not a valid IANA "
+                            f"zone: {tz!r}"
+                        ) from exc
+                normalised["timezone"] = tz
             normalised.setdefault("verify_tls", True)
             normalised.setdefault("datastores", [])
             normalised["node"] = node
@@ -191,5 +209,6 @@ def build_source(cfg_entry: dict) -> SourceAdapter:
             fingerprint=cfg_entry.get("fingerprint"),
             verify_tls=cfg_entry.get("verify_tls", True),
             datastores=cfg_entry.get("datastores") or None,
+            timezone=cfg_entry.get("timezone"),
         )
     raise ValueError(f"Unknown source type: {stype!r}")

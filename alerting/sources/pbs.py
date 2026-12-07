@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -73,6 +74,7 @@ class PbsAdapter:
         fingerprint: str | None = None,
         verify_tls: bool = True,
         datastores: list[str] | None = None,
+        timezone: str | None = None,
     ):
         self._source_id = source_id
         self._base_url = base_url.rstrip("/")
@@ -88,6 +90,7 @@ class PbsAdapter:
         self._verify_tls = verify_tls
         self._datastores = list(datastores) if datastores else []
         self._session_cache: requests.Session | None = None
+        self._tzinfo = _resolve_tzinfo(timezone)
 
     @property
     def source_id(self) -> str:
@@ -356,7 +359,7 @@ class PbsAdapter:
         status = _map_task_status(last_task)
         last_run = _task_starttime_iso(last_task)
         schedule = datastore_config.get("gc-schedule")
-        next_scheduled = _schedule_next_iso(schedule)
+        next_scheduled = _schedule_next_iso(schedule, self._tzinfo)
         return {
             "status": status,
             "last_run": last_run,
@@ -380,7 +383,7 @@ class PbsAdapter:
             if isinstance(job, dict) and job.get("store") == store
         ]
         primary = store_jobs[0] if store_jobs else {}
-        next_scheduled = _schedule_next_iso(primary.get("schedule"))
+        next_scheduled = _schedule_next_iso(primary.get("schedule"), self._tzinfo)
         outdated_after = primary.get("outdated-after")
         try:
             outdated_after_days = (
@@ -493,6 +496,201 @@ class PbsAdapter:
     def fetch_rescale_log(self, datastore_id: str) -> list[dict]:
         return []
 
+    def fetch_sync_jobs(self, store: str | None = None) -> list[dict]:
+        """List PBS sync jobs, filtered to the push direction.
+
+        Normalises the PBS ``/api2/json/config/sync`` payload to the internal
+        underscore shape so the WebUI "Import from PBS" wizard can map fields
+        onto a ``sync_links`` entry without repeating the field-rename dance.
+
+        Only ``sync-direction == "push"`` entries are returned — remote-pull
+        jobs don't correspond to the push-sync-link model.
+
+        Graceful degradation: any ``401``/``403``/``404`` (insufficient token
+        permissions, old PBS release missing /config/sync) returns an empty
+        list rather than raising, matching the pattern used for GC/verify.
+        """
+        try:
+            jobs = self._api_get("/api2/json/config/sync")
+        except requests.HTTPError as e:
+            code = e.response.status_code if e.response is not None else 0
+            if code in (401, 403, 404):
+                return []
+            raise
+        if not isinstance(jobs, list):
+            return []
+        out: list[dict] = []
+        for job in jobs:
+            if not isinstance(job, dict):
+                continue
+            translated = _pbs_to_cloud_keys(job)
+            direction = translated.get("sync_direction") or "pull"
+            if direction != "push":
+                continue
+            job_store = translated.get("store") or ""
+            if store is not None and job_store != store:
+                continue
+            group_filter_raw = translated.get("group_filter")
+            if isinstance(group_filter_raw, str):
+                group_filter = [
+                    p.strip() for p in group_filter_raw.split(",") if p.strip()
+                ]
+            elif isinstance(group_filter_raw, list):
+                group_filter = [str(p) for p in group_filter_raw if p]
+            else:
+                group_filter = []
+            transfer_last_raw = translated.get("transfer_last")
+            try:
+                transfer_last = (
+                    int(transfer_last_raw)
+                    if transfer_last_raw is not None else None
+                )
+            except (TypeError, ValueError):
+                transfer_last = None
+            max_depth_raw = translated.get("max_depth")
+            try:
+                max_depth = (
+                    int(max_depth_raw)
+                    if max_depth_raw is not None else None
+                )
+            except (TypeError, ValueError):
+                max_depth = None
+            disable_raw = translated.get("disable")
+            enabled = not (
+                disable_raw if isinstance(disable_raw, bool)
+                else str(disable_raw or "").lower() in ("1", "true", "yes")
+            )
+            out.append({
+                "id": translated.get("id") or "",
+                "store": job_store,
+                "ns": translated.get("ns", "") or "",
+                "remote": translated.get("remote") or "",
+                "remote_store": translated.get("remote_store") or "",
+                "remote_ns": translated.get("remote_ns", "") or "",
+                "schedule": translated.get("schedule"),
+                "max_depth": max_depth,
+                "transfer_last": transfer_last,
+                "group_filter": group_filter,
+                "remove_vanished": bool(translated.get("remove_vanished")),
+                "enabled": enabled,
+                "sync_direction": direction,
+                "comment": translated.get("comment"),
+            })
+        return out
+
+    def fetch_sync_job_tasks(
+        self, store: str, job_id: str | None = None,
+    ) -> dict:
+        """Return running + last-finished sync-task status for ``store``.
+
+        Queries ``/api2/json/nodes/{node}/tasks?typefilter=syncjob&store={store}``
+        once for ``running=true`` and once for ``running=false``. When
+        ``job_id`` is given, results are filtered to tasks whose ``worker_id``
+        contains the job's ID (PBS encodes the job id into the task worker id,
+        analogous to verification jobs).
+
+        Return shape:
+            {
+                "running": bool,
+                "active_starttime": iso-string | None,
+                "last_status": str | None,
+                "last_endtime": iso-string | None,
+                "upid": str | None,
+            }
+
+        Graceful degradation: ``401``/``403``/``404`` or malformed responses
+        return the "no info" payload with every field None/False instead of
+        raising; the caller treats that as "task state unknown".
+        """
+        base = {
+            "running": False,
+            "active_starttime": None,
+            "last_status": None,
+            "last_endtime": None,
+            "upid": None,
+        }
+
+        def _matches(task: dict) -> bool:
+            if job_id is None:
+                return True
+            worker_id = str(task.get("worker_id") or task.get("worker-id") or "")
+            return bool(worker_id) and job_id in worker_id
+
+        try:
+            running_tasks = self._api_get(
+                f"/api2/json/nodes/{self._node}/tasks",
+                params={
+                    "typefilter": "syncjob",
+                    "store": store,
+                    "running": "true",
+                    "limit": 20,
+                },
+            ) or []
+        except requests.HTTPError as e:
+            code = e.response.status_code if e.response is not None else 0
+            if code in (401, 403, 404):
+                return base
+            raise
+        except (SourceConnectionError, requests.RequestException):
+            return base
+        if not isinstance(running_tasks, list):
+            running_tasks = []
+
+        matching_running = [
+            t for t in running_tasks if isinstance(t, dict) and _matches(t)
+        ]
+        if matching_running:
+            matching_running.sort(
+                key=lambda t: t.get("starttime") or 0, reverse=True,
+            )
+            latest = matching_running[0]
+            base["running"] = True
+            base["active_starttime"] = _task_starttime_iso(latest)
+            base["upid"] = latest.get("upid")
+
+        try:
+            finished_tasks = self._api_get(
+                f"/api2/json/nodes/{self._node}/tasks",
+                params={
+                    "typefilter": "syncjob",
+                    "store": store,
+                    "running": "false",
+                    "limit": 20,
+                },
+            ) or []
+        except requests.HTTPError as e:
+            code = e.response.status_code if e.response is not None else 0
+            if code in (401, 403, 404):
+                return base
+            raise
+        except (SourceConnectionError, requests.RequestException):
+            return base
+        if not isinstance(finished_tasks, list):
+            finished_tasks = []
+
+        matching_finished = [
+            t for t in finished_tasks
+            if isinstance(t, dict) and _matches(t) and t.get("endtime") is not None
+        ]
+        if matching_finished:
+            matching_finished.sort(
+                key=lambda t: t.get("endtime") or 0, reverse=True,
+            )
+            latest = matching_finished[0]
+            status = (latest.get("status") or "").strip()
+            base["last_status"] = status or None
+            endtime = latest.get("endtime")
+            try:
+                base["last_endtime"] = datetime.fromtimestamp(
+                    int(endtime), tz=UTC,
+                ).isoformat() if endtime is not None else None
+            except (TypeError, ValueError, OverflowError, OSError):
+                base["last_endtime"] = None
+            if base["upid"] is None:
+                base["upid"] = latest.get("upid")
+
+        return base
+
 
 def _pbs_to_cloud_keys(item: dict) -> dict:
     """Translate dash-separated PBS field names to underscore cloud shape."""
@@ -543,11 +741,29 @@ def _task_starttime_iso(task: dict | None) -> str | None:
         return None
 
 
-def _schedule_next_iso(schedule: str | None) -> str | None:
+def _schedule_next_iso(schedule: str | None, tzinfo=None) -> str | None:
     if not schedule:
         return None
-    nxt = pbs_calendar_to_next_utc(schedule)
+    nxt = pbs_calendar_to_next_utc(schedule, tzinfo=tzinfo)
     return nxt.isoformat() if nxt is not None else None
+
+
+def _resolve_tzinfo(timezone: str | None):
+    """Resolve a timezone name to a tzinfo (fallback: UTC) for calendar parsing.
+
+    Returns ``None`` when no timezone is configured so callers can keep the
+    legacy UTC evaluation. Invalid zones degrade silently to ``None`` rather
+    than raising — the validator layer already catches malformed values.
+    """
+    if not timezone or not isinstance(timezone, str):
+        return None
+    name = timezone.strip()
+    if not name or name == "local":
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
 
 
 _PRUNE_KEEP_KEYS = (

@@ -1881,6 +1881,180 @@
             border: 1px dashed var(--border);
             border-radius: 0.45rem;
         }
+
+        /* ── Push-sync link editor & status pills ──────────────────────────── */
+        .sync-link-editor {
+            border: 1px solid var(--border);
+            border-radius: 0.45rem;
+            padding: 0.7rem 0.9rem;
+            margin-bottom: 0.7rem;
+            background: var(--surface1);
+        }
+        .sync-link-editor .source-editor-header {
+            margin-bottom: 0.5rem;
+        }
+        .sync-link-editor .form-group {
+            margin-bottom: 0;
+        }
+        .sync-link-editor .form-group label {
+            font-size: 0.82rem;
+        }
+        .sync-link-editor input[type="text"],
+        .sync-link-editor input[type="number"],
+        .sync-link-editor select,
+        .sync-link-editor textarea {
+            font-size: 0.84rem;
+        }
+        .sync-link-editor .sync-link-section-title {
+            font-size: 0.78rem;
+            color: var(--text-dim);
+            margin: 0.75rem 0 0.35rem 0;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            font-weight: 600;
+        }
+        .sync-link-editor .sync-link-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 0.45rem;
+        }
+        .sync-link-editor textarea {
+            width: 100%;
+            min-height: 3.2rem;
+            box-sizing: border-box;
+            font-family: 'Courier New', monospace;
+        }
+        .sync-link-warning {
+            margin-top: 0.4rem;
+            padding: 0.4rem 0.6rem;
+            border-radius: 0.3rem;
+            background: var(--yellow-bg);
+            color: var(--yellow);
+            font-size: 0.78rem;
+        }
+        #syncLinksList:empty + #syncLinksEmpty {
+            display: block;
+        }
+        #syncLinksEmpty {
+            display: none;
+            padding: 1rem;
+            text-align: center;
+            color: var(--text-dim);
+            font-size: 0.85rem;
+            border: 1px dashed var(--border);
+            border-radius: 0.45rem;
+        }
+        .sync-link-overview-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.82rem;
+            margin-bottom: 0.9rem;
+        }
+        .sync-link-overview-table th,
+        .sync-link-overview-table td {
+            text-align: left;
+            padding: 0.35rem 0.5rem;
+            border-bottom: 1px solid var(--border);
+        }
+        .sync-link-overview-table th {
+            color: var(--text-dim);
+            font-weight: 600;
+            text-transform: uppercase;
+            font-size: 0.7rem;
+            letter-spacing: 0.04em;
+        }
+        .sync-link-overview-table tr[data-sync-link-row] {
+            cursor: pointer;
+        }
+        .sync-link-overview-table tr[data-sync-link-row]:hover {
+            background: var(--surface2);
+        }
+        .sync-link-overview-hint {
+            padding: 0.5rem 0.6rem;
+            margin-bottom: 0.7rem;
+            font-size: 0.8rem;
+            color: var(--text-dim);
+            border: 1px dashed var(--border);
+            border-radius: 0.35rem;
+        }
+        .badge.push-source,
+        .badge.push-target {
+            background: var(--blue-bg);
+            color: var(--blue);
+        }
+        .badge.push-source.warn,
+        .badge.push-target.warn {
+            background: var(--yellow-bg);
+            color: var(--yellow);
+        }
+        .badge.push-source.error,
+        .badge.push-target.error {
+            background: var(--red-bg);
+            color: var(--red);
+        }
+        .sync-link-banner {
+            padding: 0.4rem 0.6rem;
+            margin-bottom: 0.6rem;
+            border-radius: 0.3rem;
+            font-size: 0.78rem;
+            background: var(--yellow-bg);
+            color: var(--yellow);
+        }
+        .sync-link-banner.error {
+            background: var(--red-bg);
+            color: var(--red);
+        }
+        .sync-status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            padding: 0.1rem 0.45rem;
+            border-radius: 0.3rem;
+            font-size: 0.78rem;
+            font-weight: 600;
+        }
+        .sync-status-pill.synced { color: var(--green); background: var(--green-bg); }
+        .sync-status-pill.pending-push { color: var(--yellow); background: var(--yellow-bg); }
+        .sync-status-pill.behind { color: var(--red); background: var(--red-bg); }
+        .sync-status-pill.missing { color: var(--red); background: var(--red-bg); font-weight: 700; }
+        .sync-status-pill.paused { color: var(--text-dim); background: var(--surface2); }
+        .sync-status-pill.ok { color: var(--green); background: var(--green-bg); }
+        .sync-status-pill.broken_reference { color: var(--red); background: var(--red-bg); }
+        .sync-status-pill.disabled { color: var(--text-dim); background: var(--surface2); }
+        .sync-group-status-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.4rem 0.9rem;
+            align-items: center;
+            font-size: 0.78rem;
+            color: var(--text-dim);
+            margin-top: 0.25rem;
+        }
+        .sync-group-status-row strong {
+            color: var(--text);
+            font-weight: 600;
+        }
+        .sync-link-status {
+            margin-top: 0.6rem;
+            font-size: 0.82rem;
+        }
+        .sync-link-status > summary {
+            cursor: pointer;
+            user-select: none;
+            color: var(--text-dim);
+        }
+        .sync-link-status-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 0.4rem;
+            font-size: 0.78rem;
+        }
+        .sync-link-status-table th,
+        .sync-link-status-table td {
+            text-align: left;
+            padding: 0.3rem 0.45rem;
+            border-bottom: 1px solid var(--border);
+        }
     </style>
 </head>
 <body>
@@ -1978,6 +2152,7 @@
           <button class="tab-btn" onclick="switchTab('tab-history',this)">Usage History</button>
           <button class="tab-btn" onclick="switchTab('tab-status-feed',this)">Status Feed</button>
           <button class="tab-btn" onclick="switchTab('tab-sources',this)">Sources</button>
+          <button class="tab-btn" onclick="switchTab('tab-sync-links',this);onSyncLinksTabOpened()">Push Links</button>
           <button class="tab-btn" onclick="switchTab('tab-cron',this)">Cron Setup</button>
           <button class="tab-btn" onclick="switchTab('tab-about',this);renderAboutTab()">About</button>
         </div>
@@ -2322,6 +2497,44 @@
                 </select>
               </div>
 
+              <p class="form-section-title" style="margin-top:0.75rem;margin-bottom:0.5rem;font-size:0.78rem">Push Links</p>
+              <div class="form-group">
+                <label style="font-size:0.82rem">Push Sync Missed <span class="tooltip-icon">i<span class="tooltip-text">A snapshot that should have been pushed via a configured push link is still missing on the target after the push schedule + grace period.</span></span></label>
+                <select id="cfg-prio-alert-push_sync_missed" class="per-alert-prio-select">
+                  <option value="">— tier default</option>
+                  <option value="1">1 &ndash; min (silent)</option>
+                  <option value="2">2 &ndash; low</option>
+                  <option value="3">3 &ndash; default</option>
+                  <option value="4">4 &ndash; high</option>
+                  <option value="5">5 &ndash; urgent (bypasses DND)</option>
+                  <option value="ignore">— ignore (suppress alert)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label style="font-size:0.82rem">Push Group Missing on Target <span class="tooltip-icon">i<span class="tooltip-text">A backup group exists on the push source but was never created on the target — nothing has ever been pushed for this group.</span></span></label>
+                <select id="cfg-prio-alert-push_group_missing" class="per-alert-prio-select">
+                  <option value="">— tier default</option>
+                  <option value="1">1 &ndash; min (silent)</option>
+                  <option value="2">2 &ndash; low</option>
+                  <option value="3">3 &ndash; default</option>
+                  <option value="4">4 &ndash; high</option>
+                  <option value="5">5 &ndash; urgent (bypasses DND)</option>
+                  <option value="ignore">— ignore (suppress alert)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label style="font-size:0.82rem">Push Sync Failed (PBS task) <span class="tooltip-icon">i<span class="tooltip-text">The PBS sync job tied to a push link reported a failed task. Only fires when a PBS sync-job ID is linked (Phase 6).</span></span></label>
+                <select id="cfg-prio-alert-push_sync_failed" class="per-alert-prio-select">
+                  <option value="">— tier default</option>
+                  <option value="1">1 &ndash; min (silent)</option>
+                  <option value="2">2 &ndash; low</option>
+                  <option value="3">3 &ndash; default</option>
+                  <option value="4">4 &ndash; high</option>
+                  <option value="5">5 &ndash; urgent (bypasses DND)</option>
+                  <option value="ignore">— ignore (suppress alert)</option>
+                </select>
+              </div>
+
             </div>
           </details>
         </div>
@@ -2598,6 +2811,25 @@
           </div>
         </div>
 
+        <!-- Push Links -->
+        <div id="tab-sync-links" class="tab-panel">
+          <p class="soft-note" style="margin-top:0;margin-bottom:0.75rem;">
+            Push Links track local PBS → cloud sync jobs. They map namespaces, use the
+            link schedule to time per-group push windows, and silence redundant backup
+            alerts on the target between local backup time and push time. Configure
+            source/target datastores, the push schedule and timing grace here.
+          </p>
+          <div style="display:flex;justify-content:flex-end;gap:0.5rem;margin-bottom:0.5rem;">
+            <button type="button" class="btn btn-secondary" id="syncLinksRefreshBtn" style="font-size:0.78rem;padding:0.3rem 0.65rem" onclick="refreshSyncLinksStatus()">⟳ Refresh status</button>
+          </div>
+          <div id="syncLinksOverview"></div>
+          <div id="syncLinksList"></div>
+          <div id="syncLinksEmpty">No push links configured. Add one to start tracking PBS → Cloud pushes.</div>
+          <div style="display:flex;gap:0.6rem;flex-wrap:wrap;margin-top:0.9rem;">
+            <button class="btn btn-secondary" id="addSyncLinkBtn" style="font-size:0.82rem" onclick="addSyncLink()">+ Add Push Link</button>
+          </div>
+        </div>
+
         <!-- Cron Setup -->
         <div id="tab-cron" class="tab-panel">
           <div id="docker-notice" style="display:none;">
@@ -2848,6 +3080,10 @@
               <div class="form-group">
                 <label>Datastores <span class="tooltip-icon">i<span class="tooltip-text">Comma-separated list of store names to monitor. Leave empty to auto-discover all datastores.</span></span></label>
                 <input type="text" class="src-datastores" placeholder="ssd, hdd">
+              </div>
+              <div class="form-group">
+                <label>Timezone <span class="tooltip-icon">i<span class="tooltip-text">Optional IANA timezone name (e.g. "Europe/Berlin") used to project PBS schedule strings — defaults to UTC. PBS and systemd evaluate schedules in the host's local timezone, so this must match the PBS host's /etc/timezone to project accurate next-run timestamps for GC, verify, prune and sync jobs.</span></span></label>
+                <input type="text" class="src-timezone" placeholder="Europe/Berlin">
               </div>
             </div>
           </div>

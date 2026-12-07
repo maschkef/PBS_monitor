@@ -437,7 +437,8 @@ class TestVisualAlertingDowngradesAcks:
 
     def _stub_check_datastore(self, alerts):
         def _stub(ds, config, state, backup_inventory=None,
-                 group_rules=None, persist_group_rules=False):
+                 group_rules=None, persist_group_rules=False,
+                 evaluate_schedules=True, managed_target_groups=None):
             return alerts, {}
         return _stub
 
