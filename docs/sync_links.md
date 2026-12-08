@@ -68,7 +68,7 @@ Push links live under `sync_links: []` in `config.json`. One entry per source �
 | `max_depth` | no | `null` | Mirror of the PBS sync job field: optional `0..7` cap on how deep sub-namespaces are followed; `null` means unlimited. |
 | `sync_mode` | no | `"all"` | `"all"` = every snapshot must be present on the target; `"latest"` = only the newest snapshot per group has to be present. |
 | `transfer_last` | no | `null` | Mirror of PBS's `transfer-last`. When set to `N >= 1` the engine only requires the last `N` push-ready snapshots to be present. Implied `1` for `sync_mode = "latest"`. |
-| `schedule` | yes | — | Push cadence. `kind` ∈ `{"daily", "weekly", "interval"}`. Evaluated in `ZoneInfo(schedule.timezone)` (or the daemon host's local zone when `"local"`). |
+| `schedule` | yes | — | Push cadence. `kind` ∈ `{"daily", "weekly", "interval"}`. Evaluated in `ZoneInfo(schedule.timezone)`, or `schedule_learning.timezone` (falling back to the daemon host's local zone) when set to `"local"`. |
 | `source_settle_minutes` | no | `0` | Minutes of grace added to each snapshot's `backup_time` before it counts as push-ready. Protects against race conditions when a backup starts right before the push slot. |
 | `push_grace_minutes` | no | `90` | Expected max push runtime + buffer. A snapshot missing on the target becomes `Push Sync Missed` only after `T_push + push_grace_minutes`. |
 | `group_filter.include` / `.exclude` | no | `[]` | PBS-style filter prefixes: `type:vm|ct|host`, `group:<type>/<id>`, `regex:<pattern>`. Empty `include` = every group is allowed; `exclude` wins over `include`. |

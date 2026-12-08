@@ -1578,15 +1578,13 @@ def alerting_pbs_sync_jobs(source_id: str):
 @app.route("/api/alerting/sync-links/preview")
 @require_auth
 def alerting_sync_links_preview():
-    """Return push-sync-link states + alerts from persisted state (no fetch).
+    """Return push-sync-link states + alerts from persisted state (or live).
 
-    Lightweight companion to ``/api/alerting/test/dry-run``: the dry-run
-    endpoint polls every source to replay a full cycle, whereas preview only
-    replays the sync-link engine against ``alerting/state.json`` so the UI can
-    show the current link health without hitting any backup source.  All
-    datastores already recorded in the state file count as "polled" for the
-    purpose of the evaluation — unknown or vanished sides still fall through
-    to the engine's paused-source/paused-target statuses.
+    By default (no ``live`` query param), replays the sync-link engine against
+    ``alerting/state.json`` with zero outbound HTTP calls. When ``?live=1`` is
+    passed (e.g. via the WebUI's "Refresh status" button), polls only the
+    sources referenced by enabled sync links in memory (never persisting to
+    disk) so operators see up-to-the-second source/target snapshots and status.
     """
     alerting_config, error_response = _load_visual_alerting_config_or_500()
     if error_response is not None:
@@ -1594,14 +1592,108 @@ def alerting_sync_links_preview():
     alerting_state, _ = load_visual_alerting_state()
 
     sync_links_cfg = alerting_config.get("sync_links") or []
-    known_ds_ids = set((alerting_state.get("datastores") or {}).keys())
+    live = request.args.get("live", "").strip().lower() in ("1", "true", "yes")
 
-    from alerting.sync_links import evaluate_sync_links as _eval_sl
+    from alerting.sync_links import _tzinfo_for, evaluate_sync_links as _eval_sl
+
+    source_errors: dict[str, str] = {}
+    pbs_sync_runtime = None
+
+    if live:
+        needed_ds_ids = {
+            ds_id
+            for link in sync_links_cfg
+            if link.get("enabled", True)
+            for ds_id in (
+                link.get("source_datastore_id"),
+                link.get("target_datastore_id"),
+            )
+            if ds_id
+        }
+        fetched_datastore_ids: set[str] = set()
+        if needed_ds_ids:
+            group_rules, _ = load_visual_group_rules()
+            adapters, adapter_errors = _build_adapters(alerting_config)
+            source_errors.update(adapter_errors)
+
+            ds_states_existing = alerting_state.get("datastores") or {}
+            needed_source_ids: set[str] = set()
+            for ds_id in needed_ds_ids:
+                if isinstance(ds_id, str) and ds_id.startswith("pbs:"):
+                    parts = ds_id.split(":", 2)
+                    if len(parts) >= 3 and parts[1] in adapters:
+                        needed_source_ids.add(parts[1])
+                else:
+                    state_src = (ds_states_existing.get(ds_id) or {}).get("source_id")
+                    if state_src and state_src in adapters:
+                        needed_source_ids.add(state_src)
+                    else:
+                        for aid, adp in adapters.items():
+                            if isinstance(adp, RemoteBackupsAdapter):
+                                needed_source_ids.add(aid)
+
+            snapshot_cap = max(1, alert_monitor.coerce_int(
+                (alerting_config.get("schedule_learning") or {}).get(
+                    "snapshot_retention_count",
+                )
+            ) or alert_monitor.MAX_CURRENT_SNAPSHOT_DETAILS)
+
+            pbs_adapters_by_id: dict[str, PbsAdapter] = {}
+            for source_id in needed_source_ids:
+                adapter = adapters.get(source_id)
+                if adapter is None:
+                    continue
+                try:
+                    source_datastores = adapter.fetch_datastores()
+                except (requests.RequestException, RuntimeError, SourceConnectionError) as e:
+                    source_errors[source_id] = str(e)
+                    continue
+                if isinstance(adapter, PbsAdapter):
+                    pbs_adapters_by_id[source_id] = adapter
+
+                for detail in source_datastores:
+                    ds_id = detail.get("id", "")
+                    if ds_id not in needed_ds_ids:
+                        continue
+                    backup_inventory = None
+                    if detail.get("metrics"):
+                        try:
+                            backup_inventory = adapter.fetch_backup_inventory(
+                                ds_id, snapshot_cap=snapshot_cap,
+                            )
+                        except (requests.RequestException, RuntimeError, SourceConnectionError) as e:
+                            source_errors[source_id] = str(e)
+                    alert_monitor.check_datastore(
+                        detail,
+                        alerting_config,
+                        alerting_state,
+                        backup_inventory=backup_inventory,
+                        group_rules=group_rules,
+                        persist_group_rules=False,
+                        evaluate_schedules=False,
+                    )
+                    if ds_id and backup_inventory is not None:
+                        fetched_datastore_ids.add(ds_id)
+                        ds_ref = (alerting_state.get("datastores") or {}).get(ds_id)
+                        if isinstance(ds_ref, dict) and ds_ref.get("vanished_at"):
+                            ds_ref["vanished_at"] = None
+
+            if pbs_adapters_by_id:
+                pbs_sync_runtime = alert_monitor._collect_pbs_sync_runtime(
+                    sync_links_cfg, pbs_adapters_by_id,
+                )
+        else:
+            fetched_datastore_ids = set((alerting_state.get("datastores") or {}).keys())
+    else:
+        fetched_datastore_ids = set((alerting_state.get("datastores") or {}).keys())
+
     sync_alerts, sync_link_states = _eval_sl(
         sync_links_cfg, alerting_state, alerting_config,
-        fetched_datastore_ids=known_ds_ids,
+        fetched_datastore_ids=fetched_datastore_ids,
+        pbs_sync_runtime=pbs_sync_runtime,
     )
 
+    ds_states = alerting_state.get("datastores") or {}
     ack_map = (alerting_state or {}).get("acknowledged_alerts") or {}
     links_payload = []
     for link in sync_links_cfg:
@@ -1610,6 +1702,16 @@ def alerting_sync_links_preview():
             continue
         link_state = sync_link_states.get(link_id) or {}
         summary = _alerting_ui._link_summary(link, link_state)
+        summary["source_last_inventory_at"] = (
+            ds_states.get(link.get("source_datastore_id")) or {}
+        ).get("last_inventory_at")
+        summary["target_last_inventory_at"] = (
+            ds_states.get(link.get("target_datastore_id")) or {}
+        ).get("last_inventory_at")
+        summary["evaluated_at"] = link_state.get("evaluated_at")
+        summary["effective_timezone"] = str(
+            _tzinfo_for((link.get("schedule") or {}).get("timezone"), alerting_config)
+        )
         summary["groups"] = [
             _alerting_ui._group_sync_entry(link, link_state, group_record)
             for group_record in (link_state.get("groups") or {}).values()
@@ -1620,6 +1722,8 @@ def alerting_sync_links_preview():
         _alerting_ui._serialize_alert(alert, ack_map) for alert in sync_alerts
     ]
     return jsonify({
+        "mode": "live" if live else "cached",
+        "source_errors": source_errors,
         "links": links_payload,
         "alerts": alerts_payload,
     })

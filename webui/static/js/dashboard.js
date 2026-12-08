@@ -2916,7 +2916,7 @@
                         </div>
                         <div class="form-group">
                             <label>Timezone</label>
-                            <input type="text" class="sl-sched-tz" value="${escHtml(timezone)}" placeholder="local or e.g. Europe/Berlin">
+                            <input type="text" class="sl-sched-tz" value="${escHtml(timezone)}" placeholder="local (= Schedule Learning TZ) or Europe/Berlin" title="Use 'local' to inherit the Schedule Learning timezone (or host timezone), or enter an IANA zone like Europe/Berlin.">
                         </div>
                         <div class="form-group">
                             <label>Daily slots <span style="color:var(--text-dim);font-weight:400">(HH:MM, comma-separated)</span></label>
@@ -2964,7 +2964,7 @@
                     <div class="sync-link-grid">
                         <div class="form-group">
                             <label>Alert on missing group</label>
-                            <label style="display:flex;align-items:center;gap:0.4rem;"><input type="checkbox" class="sl-alert-missing" ${alertMissing ? 'checked' : ''}> raise an alert if a target-only group has no local counterpart</label>
+                            <label style="display:flex;align-items:center;gap:0.4rem;"><input type="checkbox" class="sl-alert-missing" ${alertMissing ? 'checked' : ''}> raise an alert if a source group has no counterpart on the target</label>
                         </div>
                     </div>
 
@@ -3231,14 +3231,20 @@
         function onSyncLinksTabOpened() {
             if (_syncLinksAutoLoaded) return;
             _syncLinksAutoLoaded = true;
-            refreshSyncLinksStatus();
+            refreshSyncLinksStatus(false);
         }
 
-        async function refreshSyncLinksStatus() {
+        async function refreshSyncLinksStatus(live = false) {
             const btn = document.getElementById('syncLinksRefreshBtn');
-            if (btn) { btn.disabled = true; btn.textContent = '⟳ Loading…'; }
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = live ? '⟳ Fetching live…' : '⟳ Loading…';
+            }
             try {
-                const preview = await fetchJson('/api/alerting/sync-links/preview');
+                const url = live
+                    ? '/api/alerting/sync-links/preview?live=1'
+                    : '/api/alerting/sync-links/preview';
+                const preview = await fetchJson(url);
                 _lastSyncLinksPreview = preview;
                 renderSyncLinksOverview(preview);
                 renderSyncLinksDetails(preview);
@@ -3258,8 +3264,16 @@
                 el.innerHTML = `<div class="browser-error" style="margin-bottom:0.6rem;">Preview failed: ${escHtml(preview.error)}</div>`;
                 return;
             }
+            const sourceErrors = preview.source_errors || {};
+            const errKeys = Object.keys(sourceErrors);
+            const errBanner = errKeys.length
+                ? `<div class="sync-link-warning" style="margin-bottom:0.6rem;">Live fetch error: ${errKeys.map(k => `${escHtml(k)}: ${escHtml(sourceErrors[k])}`).join('; ')}</div>`
+                : '';
             const links = preview.links || [];
-            if (!links.length) { el.innerHTML = ''; return; }
+            if (!links.length) { el.innerHTML = errBanner; return; }
+            const modeHint = preview.mode === 'live'
+                ? '<div class="soft-note" style="margin-bottom:0.4rem;font-size:0.75rem;">Live check — fetched current inventories from source and target.</div>'
+                : '<div class="soft-note" style="margin-bottom:0.4rem;font-size:0.75rem;">Cached daemon state — click "Refresh status" to fetch live inventories.</div>';
             const rows = links.map(l => {
                 const statusCls = SYNC_LINK_STATUS_CLASS[l.status] || 'disabled';
                 const statusLabel = SYNC_LINK_STATUS_LABELS[l.status] || (l.status || '—');
@@ -3282,7 +3296,7 @@
                     <td>${escHtml(summaryText)}${caps ? '<br>' + caps : ''}</td>
                 </tr>`;
             }).join('');
-            el.innerHTML = `<table class="sync-link-overview-table">
+            el.innerHTML = `${errBanner}${modeHint}<table class="sync-link-overview-table">
                 <thead><tr><th>Link</th><th>Route</th><th>Status</th><th>Next push</th><th>Groups</th></tr></thead>
                 <tbody>${rows}</tbody>
             </table>`;
@@ -3290,6 +3304,7 @@
 
         function renderSyncLinksDetails(preview) {
             const previewLinks = (preview && preview.links) || [];
+            const mode = (preview && preview.mode) || 'cached';
             const byId = {};
             previewLinks.forEach(l => { if (l.link_id) byId[l.link_id] = l; });
             document.querySelectorAll('#syncLinksList .sync-link-editor').forEach(root => {
@@ -3299,15 +3314,19 @@
                 const data = linkId ? byId[linkId] : null;
                 if (!linkId) { detail.innerHTML = '<div class="soft-note" style="margin-top:0.6rem;">Save to refresh status.</div>'; return; }
                 if (!data) { detail.innerHTML = '<div class="soft-note" style="margin-top:0.6rem;">No status yet — save and refresh.</div>'; return; }
-                detail.innerHTML = _renderSyncLinkStatusBody(data);
+                detail.innerHTML = _renderSyncLinkStatusBody(data, mode);
             });
         }
 
-        function _renderSyncLinkStatusBody(link) {
+        function _renderSyncLinkStatusBody(link, mode = 'cached') {
             const statusCls = SYNC_LINK_STATUS_CLASS[link.status] || 'disabled';
             const statusLabel = SYNC_LINK_STATUS_LABELS[link.status] || (link.status || '—');
             const reason = link.status_reason ? ` <span style="color:var(--text-dim);">(${escHtml(link.status_reason)})</span>` : '';
             const nextPush = link.next_push_at ? formatDate(link.next_push_at) : '—';
+            const tzHint = link.effective_timezone ? ` (${escHtml(link.effective_timezone)})` : '';
+            const srcInv = link.source_last_inventory_at ? formatDate(link.source_last_inventory_at) : '—';
+            const tgtInv = link.target_last_inventory_at ? formatDate(link.target_last_inventory_at) : '—';
+            const modeLabel = mode === 'live' ? 'Live check' : 'Cached state';
             const caps = (link.cap_warnings || []).length
                 ? `<div class="sync-link-warning" style="margin-top:0.6rem;">${escHtml((link.cap_warnings || []).join('; '))}</div>`
                 : '';
@@ -3339,7 +3358,8 @@
             return `
                 <div style="margin-top:0.6rem;display:flex;flex-wrap:wrap;gap:0.9rem;align-items:center;">
                     <span><span class="sync-status-pill ${statusCls}">${escHtml(statusLabel)}</span>${reason}</span>
-                    <span style="color:var(--text-dim);font-size:0.78rem;">Next push: ${escHtml(nextPush)}</span>
+                    <span style="color:var(--text-dim);font-size:0.78rem;">Next push: ${escHtml(nextPush)}${tzHint}</span>
+                    <span style="color:var(--text-dim);font-size:0.75rem;">${escHtml(modeLabel)} · Inventories: source ${escHtml(srcInv)}, target ${escHtml(tgtInv)}</span>
                 </div>
                 ${caps}
                 <div style="margin-top:0.6rem;">${table}</div>
@@ -3659,6 +3679,13 @@
                 if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
                 if (hadSourcesDirty || hadSyncLinksDirty) {
                     await loadConfig();
+                    if (hadSyncLinksDirty) {
+                        const syncTab = document.getElementById('tab-sync-links');
+                        if (syncTab && syncTab.classList.contains('active')) {
+                            _syncLinksAutoLoaded = true;
+                            refreshSyncLinksStatus(true);
+                        }
+                    }
                 }
                 setSettingsMsg('✓ Saved.', 'ok');
                 window._alertingConfig = {

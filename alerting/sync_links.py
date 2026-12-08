@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from alerting.normalization import coerce_int, make_rule_key, unix_to_iso
-from alerting.schedule import Alert, parse_iso
+from alerting.schedule import Alert, get_schedule_timezone, parse_iso
 
 # ── Namespace helpers ──────────────────────────────────────────────────────
 
@@ -181,13 +181,17 @@ def topological_sort_sync_links(sync_links):
 
 # ── Next-push computation ──────────────────────────────────────────────────
 
-def _tzinfo_for(timezone_name):
-    """Resolve a timezone string to a ``tzinfo`` with a safe local fallback."""
+def _tzinfo_for(timezone_name, config=None):
+    """Resolve a timezone string to a ``tzinfo`` with schedule/local fallback."""
     if not timezone_name or timezone_name == "local":
+        if isinstance(config, dict):
+            return get_schedule_timezone(config)
         return datetime.now(UTC).astimezone().tzinfo
     try:
         return ZoneInfo(timezone_name)
     except ZoneInfoNotFoundError:
+        if isinstance(config, dict):
+            return get_schedule_timezone(config)
         return datetime.now(UTC).astimezone().tzinfo
 
 
@@ -514,7 +518,7 @@ def _evaluate_single_link(
         return link_state, []
 
     schedule = link.get("schedule") or {}
-    tzinfo = _tzinfo_for(schedule.get("timezone"))
+    tzinfo = _tzinfo_for(schedule.get("timezone"), config)
     retention_cap = _snapshot_retention_cap(config)
 
     next_push = compute_next_push_after(now_utc, schedule, tzinfo)

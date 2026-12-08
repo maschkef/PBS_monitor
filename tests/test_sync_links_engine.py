@@ -950,3 +950,60 @@ class TestRemovalExplanation:
         assert is_snapshot_removal_explained_by_sync_link(
             "cloud-ds", group_record, [123, 456], [link], state,
         ) is False
+
+
+class TestTimezoneInheritance:
+    def test_local_timezone_inherits_schedule_learning_timezone(self):
+        # Link uses timezone="local" with interval 120m anchored at 00:55
+        # (minute 55). Global config sets schedule_learning.timezone="Europe/Berlin".
+        # At 19:18 CET (= 18:18 UTC), slots in Berlin are 00:55, 02:55, ...,
+        # 18:55, 20:55 CET, so next_push_at must be 20:55 CET (= 19:55 UTC),
+        # NOT 18:55 UTC (19:55 CET).
+        link = _link(
+            created_at="2026-12-01T00:00:00+00:00",
+            schedule={
+                "kind": "interval",
+                "timezone": "local",
+                "interval_minutes": 120,
+                "interval_anchor_minute": 55,
+            },
+        )
+        state = _state(
+            ("pbs:home:store", _ds_state("pbs:home:store", "pbs", "home")),
+            ("cloud-ds", _ds_state("cloud-ds", "remote_backups", "default")),
+        )
+        config = {"schedule_learning": {"timezone": "Europe/Berlin"}}
+        now = datetime(2026, 12, 7, 18, 18, tzinfo=UTC)  # 19:18 CET
+        alerts, states = evaluate_sync_links(
+            [link], state, config,
+            fetched_datastore_ids=["pbs:home:store", "cloud-ds"],
+            now_utc=now,
+        )
+        assert alerts == []
+        next_push = datetime.fromisoformat(states["l1"]["next_push_at"])
+        assert next_push.astimezone(BERLIN) == datetime(2026, 12, 7, 20, 55, tzinfo=BERLIN)
+        assert next_push.astimezone(UTC) == datetime(2026, 12, 7, 19, 55, tzinfo=UTC)
+
+    def test_explicit_timezone_overrides_schedule_learning_timezone(self):
+        link = _link(
+            created_at="2026-12-01T00:00:00+00:00",
+            schedule={
+                "kind": "interval",
+                "timezone": "UTC",
+                "interval_minutes": 120,
+                "interval_anchor_minute": 55,
+            },
+        )
+        state = _state(
+            ("pbs:home:store", _ds_state("pbs:home:store", "pbs", "home")),
+            ("cloud-ds", _ds_state("cloud-ds", "remote_backups", "default")),
+        )
+        config = {"schedule_learning": {"timezone": "Europe/Berlin"}}
+        now = datetime(2026, 12, 7, 18, 18, tzinfo=UTC)
+        _, states = evaluate_sync_links(
+            [link], state, config,
+            fetched_datastore_ids=["pbs:home:store", "cloud-ds"],
+            now_utc=now,
+        )
+        next_push = datetime.fromisoformat(states["l1"]["next_push_at"])
+        assert next_push.astimezone(UTC) == datetime(2026, 12, 7, 18, 55, tzinfo=UTC)

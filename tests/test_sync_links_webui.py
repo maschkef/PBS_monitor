@@ -416,12 +416,18 @@ class TestSyncLinksPreview:
         rv = client_no_auth.get("/api/alerting/sync-links/preview")
         assert rv.status_code == 200
         data = rv.get_json()
+        assert data["mode"] == "cached"
+        assert data["source_errors"] == {}
         assert len(data["links"]) == 1
         link = data["links"][0]
         assert link["link_id"] == "home-to-cloud"
         assert link["source_datastore_id"] == "pbs:home:store"
         assert link["target_datastore_id"] == "cloud-ds"
         assert link["status"] in ("behind", "pending", "ok")
+        assert "effective_timezone" in link
+        assert "source_last_inventory_at" in link
+        assert "target_last_inventory_at" in link
+        assert "evaluated_at" in link
         assert isinstance(link["groups"], list)
         assert len(link["groups"]) == 1
         assert link["groups"][0]["backup_type"] == "vm"
@@ -448,6 +454,75 @@ class TestSyncLinksPreview:
 
         rv = client_no_auth.get("/api/alerting/sync-links/preview")
         assert rv.status_code == 200
+
+    def test_preview_live_polls_adapters_when_state_is_stale(
+        self, client_no_auth, monkeypatch, tmp_path, push_scenario,
+    ):
+        """``?live=1`` fetches current inventories without mutating state.json."""
+        snap_time, make_state = push_scenario
+        _write_config(tmp_path, _config_with_pbs_before_cloud([_sync_link_cfg()]))
+        stale_state = make_state()
+        _write_state(tmp_path, stale_state)
+        state_before = (tmp_path / "state.json").read_text()
+
+        # Live target now has the snapshot that was missing in stale state.json.
+        monkeypatch.setattr(
+            RemoteBackupsAdapter, "fetch_datastores",
+            lambda self: [_cloud_detail(True)],
+        )
+        monkeypatch.setattr(
+            RemoteBackupsAdapter, "fetch_backup_inventory",
+            lambda self, ds_id, *, snapshot_cap: {
+                "summary": {"namespace_count": 1, "group_count": 1,
+                            "snapshot_count": 1},
+                "groups": [{
+                    "group_key": json.dumps(["", "vm", "100"], separators=(",", ":")),
+                    "namespace": "", "backup_type": "vm", "backup_id": "100",
+                    "display_name": "vm/100", "comment": None,
+                    "last_backup_at": datetime.fromtimestamp(snap_time, UTC).isoformat(),
+                    "backup_count": 1, "protected_snapshot_count": 0,
+                    "current_snapshots": [_snap(snap_time)],
+                }],
+            },
+        )
+
+        rv = client_no_auth.get("/api/alerting/sync-links/preview?live=1")
+        assert rv.status_code == 200
+        data = rv.get_json()
+        assert data["mode"] == "live"
+        assert data["source_errors"] == {}
+        assert data["alerts"] == []
+        assert len(data["links"]) == 1
+        link = data["links"][0]
+        assert link["status"] == "ok"
+        assert link["source_last_inventory_at"] is not None
+        assert link["target_last_inventory_at"] is not None
+        assert len(link["groups"]) == 1
+        assert link["groups"][0]["status"] == "synced"
+        # Read-only WebUI guarantee: persisted state.json is untouched.
+        assert (tmp_path / "state.json").read_text() == state_before
+
+    def test_preview_live_handles_adapter_failure_gracefully(
+        self, client_no_auth, monkeypatch, tmp_path, push_scenario,
+    ):
+        """When a source fails during ``?live=1``, report source_errors + paused."""
+        _snap_time, make_state = push_scenario
+        _write_config(tmp_path, _config_with_pbs_before_cloud([_sync_link_cfg()]))
+        _write_state(tmp_path, make_state())
+
+        def _fail_pbs(self):
+            raise RuntimeError("PBS connection refused")
+
+        monkeypatch.setattr(PbsAdapter, "fetch_datastores", _fail_pbs)
+
+        rv = client_no_auth.get("/api/alerting/sync-links/preview?live=1")
+        assert rv.status_code == 200
+        data = rv.get_json()
+        assert data["mode"] == "live"
+        assert "home" in data["source_errors"]
+        assert "connection refused" in data["source_errors"]["home"]
+        assert len(data["links"]) == 1
+        assert data["links"][0]["status"] == "paused_source_unavailable"
 
 
 # ── /api/alerting/group-rule hint ──────────────────────────────────────────
