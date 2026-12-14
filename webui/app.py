@@ -1623,7 +1623,8 @@ def alerting_sync_links_preview():
     sync_links_cfg = alerting_config.get("sync_links") or []
     live = request.args.get("live", "").strip().lower() in ("1", "true", "yes")
 
-    from alerting.sync_links import _tzinfo_for, evaluate_sync_links as _eval_sl
+    from alerting.sync_links import _tzinfo_for
+    from alerting.sync_links import evaluate_sync_links as _eval_sl
 
     source_errors: dict[str, str] = {}
     pbs_sync_runtime = None
