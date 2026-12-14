@@ -29,6 +29,19 @@
         const usageHistoryHiddenSeries = new Map();   // dsId → Set<"percent"|"used-bytes"|"total-bytes"|"points"|"warn"|"crit">
         const USAGE_HISTORY_DEFAULT_HIDDEN_SERIES = ['points'];
         const usageHistoryZoom = new Map();           // dsId → { from, to } (unix seconds)
+        const FORECAST_PREFS_KEY = 'pbs_monitor_forecast_v1';
+        const FORECAST_HORIZON_OPTIONS = [30, 90, 180, 365];
+        const FORECAST_BASIS_OPTIONS = [
+            { value: 'visible', label: 'Visible range' },
+            { value: '7d', label: 'Last 7d' },
+            { value: '14d', label: 'Last 14d' },
+            { value: '30d', label: 'Last 30d' },
+            { value: '90d', label: 'Last 90d' },
+            { value: 'custom', label: 'Custom' },
+        ];
+        const usageForecastPrefs = new Map();         // dsId → { enabled, basisMode, fitFrom, fitTo, horizonDays, dragMode }
+        const usageForecastCache = new Map();         // dsId → { key, data }
+        const loadingUsageForecast = new Set();
         let chartDragState = null;
         let _statusBannerTimer = null;
 
@@ -1424,6 +1437,218 @@
             return items.join('');
         }
 
+        function formatGb(gb) {
+            if (gb === null || gb === undefined || Number.isNaN(Number(gb))) return 'N/A';
+            const n = Number(gb);
+            const isWhole = Math.abs(n - Math.round(n)) < 0.05;
+            const text = isWhole
+                ? Math.round(n).toLocaleString('en-US')
+                : n.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+            return `${text} GB`;
+        }
+
+        function renderGaugeAutoscalingMarkers(ds) {
+            if (ds.source_type === 'pbs' || !ds.autoscaling || !ds.autoscaling.enabled) return '';
+            const lower = Number(ds.autoscaling.lower_threshold);
+            const upper = Number(ds.autoscaling.upper_threshold);
+            const markers = [];
+            if (!ds.autoscaling.scale_up_only && Number.isFinite(lower) && lower > 0 && lower < 100) {
+                markers.push(`<span class="gauge-marker lower" style="left:${lower}%" title="${escHtml(`Scale-down threshold: ${lower}%`)}"></span>`);
+            }
+            if (Number.isFinite(upper) && upper > 0 && upper <= 100) {
+                markers.push(`<span class="gauge-marker upper" style="left:${upper}%" title="${escHtml(`Scale-up threshold: ${upper}%`)}"></span>`);
+            }
+            return markers.join('');
+        }
+
+        function renderStorageAutoscalingSummary(ds) {
+            if (ds.source_type === 'pbs' || !ds.autoscaling || !ds.autoscaling.enabled) return '';
+            const proj = ds.autoscaling.projection;
+            if (!proj) return '';
+            const up = proj.scale_up || {};
+            const down = proj.scale_down || {};
+
+            let upValue;
+            if (up.possible) {
+                if (up.triggered) {
+                    upValue = `<span style="color:var(--yellow);font-weight:600">Triggered (≥ ${escHtml(formatGb(up.trigger_gb))})</span>`;
+                } else {
+                    upValue = `${escHtml(formatGb(up.trigger_gb))} <span style="color:var(--text-dim)">(+${escHtml(formatGb(up.delta_gb))})</span>`;
+                }
+            } else if (up.reason === 'max_reached') {
+                upValue = `<span style="color:var(--text-dim)">Max (${escHtml(formatGb(proj.max_gb))})</span>`;
+            } else {
+                upValue = `<span style="color:var(--text-dim)">—</span>`;
+            }
+
+            let downValue;
+            if (down.possible) {
+                if (down.triggered) {
+                    downValue = `<span style="color:var(--cyan);font-weight:600">Triggered (≤ ${escHtml(formatGb(down.trigger_gb))})</span>`;
+                } else {
+                    downValue = `${escHtml(formatGb(down.trigger_gb))} <span style="color:var(--text-dim)">(−${escHtml(formatGb(down.delta_gb))})</span>`;
+                }
+            } else if (down.reason === 'scale_up_only') {
+                downValue = `<span style="color:var(--text-dim)">Disabled (Up only)</span>`;
+            } else if (down.reason === 'min_reached') {
+                downValue = `<span style="color:var(--text-dim)">Min (${escHtml(formatGb(proj.min_gb))})</span>`;
+            } else {
+                downValue = `<span style="color:var(--text-dim)">—</span>`;
+            }
+
+            return `
+                <div class="status-row" style="margin-top:0.5rem;padding-top:0.5rem;border-top:1px solid rgba(var(--rgb-text),0.06)">
+                    <span class="status-label">Scale Up</span>
+                    <span class="status-value">${upValue}</span>
+                </div>
+                <div class="status-row">
+                    <span class="status-label">Scale Down</span>
+                    <span class="status-value">${downValue}</span>
+                </div>
+                <button type="button" class="scaling-details-btn" onclick="openAutoscalingModal(${escHtml(JSON.stringify(ds.id))})">
+                    Scaling details ▸
+                </button>`;
+        }
+
+        function openAutoscalingModal(dsId) {
+            const ds = (currentDatastores || []).find(d => d.id === dsId);
+            if (!ds || !ds.autoscaling || !ds.autoscaling.projection) return;
+            const proj = ds.autoscaling.projection;
+            const up = proj.scale_up || {};
+            const down = proj.scale_down || {};
+            const m = ds.metrics || {};
+
+            const titleEl = document.getElementById('autoscalingModalTitle');
+            const bodyEl = document.getElementById('autoscalingModalBody');
+            if (!titleEl || !bodyEl) return;
+
+            titleEl.textContent = `⚖️ Autoscaling Details — ${ds.name || ds.id}`;
+
+            const currentBar = `
+                <div class="autoscale-current-bar">
+                    <span>Current: <strong>${escHtml(formatGb(proj.current_used_gb))} / ${escHtml(formatGb(proj.current_size_gb))} (${proj.current_used_percent}%)</strong></span>
+                    <span>Thresholds: <strong>${proj.lower_threshold}% – ${proj.upper_threshold}%</strong></span>
+                    <span>Mode: <strong>${proj.scale_up_only ? 'Scale up only' : 'Up & down'}</strong></span>
+                    <span>Step: <strong>±${escHtml(formatGb(proj.step_gb))}</strong></span>
+                </div>`;
+
+            let upCard;
+            if (up.possible) {
+                const postColor = gaugeColor(up.post_scale_percent, m.storage_warn_percent, m.storage_crit_percent);
+                const triggerNote = up.triggered
+                    ? `<span style="color:var(--yellow);font-weight:600">Threshold reached — scale-up pending</span>`
+                    : `+${escHtml(formatGb(up.delta_gb))} remaining`;
+                const nextUpText = up.next_scale_up_gb != null
+                    ? `${escHtml(formatGb(up.next_scale_up_gb))} <span style="color:var(--text-dim)">(+${escHtml(formatGb(up.next_scale_up_headroom_gb))})</span>`
+                    : `<span style="color:var(--text-dim)">Max reached (${escHtml(formatGb(proj.max_gb))})</span>`;
+                const backDownText = up.scale_back_down_gb != null
+                    ? `below ${escHtml(formatGb(up.scale_back_down_gb))} (${proj.lower_threshold}%)`
+                    : `<span style="color:var(--text-dim)">${proj.scale_up_only ? 'Disabled (Up only)' : '—'}</span>`;
+                const hystWarn = up.hysteresis_warning
+                    ? `<div class="autoscale-warn">⚠ After scaling up to ${escHtml(formatGb(up.next_size_gb))}, utilization (${up.post_scale_percent}%) would already be at or below the lower threshold (${proj.lower_threshold}%). Consider widening the threshold band to avoid oscillation.</div>`
+                    : '';
+                upCard = `
+                    <div class="autoscale-sim-card">
+                        <div class="autoscale-sim-title up">
+                            <span>▲ Next Scale-Up</span>
+                            <span>${escHtml(formatGb(proj.current_size_gb))} → ${escHtml(formatGb(up.next_size_gb))}</span>
+                        </div>
+                        <div class="status-row">
+                            <span class="status-label">Triggers at (${proj.upper_threshold}%)</span>
+                            <span class="status-value">${escHtml(formatGb(up.trigger_gb))}</span>
+                        </div>
+                        <div class="status-row">
+                            <span class="status-label">Headroom</span>
+                            <span class="status-value">${triggerNote}</span>
+                        </div>
+                        <div class="status-row">
+                            <span class="status-label">Usage after scale-up</span>
+                            <span class="status-value" style="font-weight:700">${up.post_scale_percent}%</span>
+                        </div>
+                        <div class="autoscale-post-bar">
+                            <div class="autoscale-post-fill gauge-bar-fill ${postColor}" style="width:${Math.min(up.post_scale_percent, 100)}%"></div>
+                        </div>
+                        <div class="status-row">
+                            <span class="status-label">Following scale-up</span>
+                            <span class="status-value">${nextUpText}</span>
+                        </div>
+                        <div class="status-row">
+                            <span class="status-label">Would scale back down</span>
+                            <span class="status-value">${backDownText}</span>
+                        </div>
+                        ${hystWarn}
+                    </div>`;
+            } else {
+                upCard = `
+                    <div class="autoscale-sim-card">
+                        <div class="autoscale-sim-title up"><span>▲ Next Scale-Up</span></div>
+                        <div class="soft-note">Maximum datastore size reached (${escHtml(formatGb(proj.max_gb))}). Automatic scale-up is not possible beyond this limit.</div>
+                    </div>`;
+            }
+
+            let downCard;
+            if (down.possible) {
+                const postColor = gaugeColor(down.post_scale_percent, m.storage_warn_percent, m.storage_crit_percent);
+                const triggerNote = down.triggered
+                    ? `<span style="color:var(--cyan);font-weight:600">Threshold reached — scale-down pending</span>`
+                    : `−${escHtml(formatGb(down.delta_gb))} to free`;
+                const nextDownText = down.next_scale_down_gb != null
+                    ? `below ${escHtml(formatGb(down.next_scale_down_gb))} (${proj.lower_threshold}%)`
+                    : `<span style="color:var(--text-dim)">Min reached (${escHtml(formatGb(proj.min_gb))})</span>`;
+                const backUpText = down.scale_back_up_gb != null
+                    ? `at ${escHtml(formatGb(down.scale_back_up_gb))} (${proj.upper_threshold}%)`
+                    : `<span style="color:var(--text-dim)">—</span>`;
+                const hystWarn = down.hysteresis_warning
+                    ? `<div class="autoscale-warn">⚠ After scaling down to ${escHtml(formatGb(down.next_size_gb))}, utilization (${down.post_scale_percent}%) would immediately meet or exceed the upper threshold (${proj.upper_threshold}%).</div>`
+                    : '';
+                downCard = `
+                    <div class="autoscale-sim-card">
+                        <div class="autoscale-sim-title down">
+                            <span>▼ Next Scale-Down</span>
+                            <span>${escHtml(formatGb(proj.current_size_gb))} → ${escHtml(formatGb(down.next_size_gb))}</span>
+                        </div>
+                        <div class="status-row">
+                            <span class="status-label">Triggers below (${proj.lower_threshold}%)</span>
+                            <span class="status-value">${escHtml(formatGb(down.trigger_gb))}</span>
+                        </div>
+                        <div class="status-row">
+                            <span class="status-label">Distance</span>
+                            <span class="status-value">${triggerNote}</span>
+                        </div>
+                        <div class="status-row">
+                            <span class="status-label">Usage after scale-down</span>
+                            <span class="status-value" style="font-weight:700">${down.post_scale_percent}%</span>
+                        </div>
+                        <div class="autoscale-post-bar">
+                            <div class="autoscale-post-fill gauge-bar-fill ${postColor}" style="width:${Math.min(down.post_scale_percent, 100)}%"></div>
+                        </div>
+                        <div class="status-row">
+                            <span class="status-label">Following scale-down</span>
+                            <span class="status-value">${nextDownText}</span>
+                        </div>
+                        <div class="status-row">
+                            <span class="status-label">Would scale back up</span>
+                            <span class="status-value">${backUpText}</span>
+                        </div>
+                        ${hystWarn}
+                    </div>`;
+            } else {
+                const downReason = down.reason === 'scale_up_only'
+                    ? 'Automatic downscaling is disabled (Scale Up Only is active).'
+                    : down.reason === 'min_reached'
+                        ? `Minimum datastore size reached (${escHtml(formatGb(proj.min_gb))}). Cannot scale down further.`
+                        : 'No lower threshold configured.';
+                downCard = `
+                    <div class="autoscale-sim-card">
+                        <div class="autoscale-sim-title down"><span>▼ Next Scale-Down</span></div>
+                        <div class="soft-note">${downReason}</div>
+                    </div>`;
+            }
+
+            bodyEl.innerHTML = `${currentBar}<div class="autoscale-sim-grid">${upCard}${downCard}</div>`;
+            openModal('autoscalingModal');
+        }
+
         function renderDatastore(ds) {
             const m = ds.metrics;
             const pct = m.used_percent;
@@ -1483,6 +1708,7 @@
                             <div class="gauge-container">
                                 <div class="gauge-bar-bg">
                                     <div class="gauge-bar-fill ${color}" style="width:${Math.min(pct, 100)}%"></div>
+                                    ${renderGaugeAutoscalingMarkers(ds)}
                                 </div>
                                 <div class="gauge-labels">
                                     <span>${m.used_human} used</span>
@@ -1497,6 +1723,7 @@
                                 <span class="status-label">Backups</span>
                                 <span class="status-value" style="color:var(--cyan);font-weight:700">${m.backup_count}</span>
                             </div>
+                            ${renderStorageAutoscalingSummary(ds)}
                         </div>
 
                         <!-- Jobs -->
@@ -1650,6 +1877,223 @@
             await loadUsageHistory(dsId, usageHistoryRangeFor(dsId));
         }
 
+        function loadForecastPrefsFromStorage() {
+            try {
+                const raw = localStorage.getItem(FORECAST_PREFS_KEY);
+                if (!raw) return;
+                const parsed = JSON.parse(raw);
+                if (!parsed || typeof parsed !== 'object') return;
+                for (const [dsId, p] of Object.entries(parsed)) {
+                    if (!p || typeof p !== 'object') continue;
+                    usageForecastPrefs.set(dsId, {
+                        enabled: Boolean(p.enabled),
+                        basisMode: typeof p.basisMode === 'string' ? p.basisMode : 'visible',
+                        fitFrom: Number.isFinite(p.fitFrom) ? p.fitFrom : null,
+                        fitTo: Number.isFinite(p.fitTo) ? p.fitTo : null,
+                        horizonDays: FORECAST_HORIZON_OPTIONS.includes(Number(p.horizonDays)) ? Number(p.horizonDays) : 30,
+                        dragMode: p.dragMode === 'basis' ? 'basis' : 'zoom',
+                    });
+                }
+            } catch (_) { /* ignore storage errors */ }
+        }
+
+        function saveForecastPrefsToStorage() {
+            try {
+                const obj = {};
+                for (const [dsId, pref] of usageForecastPrefs.entries()) {
+                    obj[dsId] = pref;
+                }
+                localStorage.setItem(FORECAST_PREFS_KEY, JSON.stringify(obj));
+            } catch (_) { /* ignore storage errors */ }
+        }
+
+        function forecastPrefFor(dsId) {
+            let pref = usageForecastPrefs.get(dsId);
+            if (!pref) {
+                pref = {
+                    enabled: false,
+                    basisMode: 'visible',
+                    fitFrom: null,
+                    fitTo: null,
+                    horizonDays: 30,
+                    dragMode: 'zoom',
+                };
+                usageForecastPrefs.set(dsId, pref);
+            }
+            return pref;
+        }
+
+        function resolveForecastBasisWindow(dsId, pref) {
+            const cached = usageHistoryCache.get(dsId);
+            const data = cached && cached.data;
+            const zoom = usageHistoryZoom.get(dsId) || null;
+            if (pref.basisMode === 'custom' && pref.fitFrom && pref.fitTo && pref.fitFrom < pref.fitTo) {
+                return { from: pref.fitFrom, to: pref.fitTo };
+            }
+            if (pref.basisMode === 'visible') {
+                if (zoom && zoom.from < zoom.to) {
+                    return { from: zoom.from, to: zoom.to };
+                }
+                if (data && data.oldest_ts && data.newest_ts && data.oldest_ts < data.newest_ts) {
+                    return { from: data.oldest_ts, to: data.newest_ts };
+                }
+                return null;
+            }
+            const daysMatch = /^(\d+)d$/.exec(pref.basisMode || '');
+            if (daysMatch) {
+                const days = parseInt(daysMatch[1], 10);
+                const endTs = (!zoom && data && data.newest_ts) ? data.newest_ts : Math.floor(Date.now() / 1000);
+                return { from: Math.max(1, endTs - days * 86400), to: endTs };
+            }
+            return null;
+        }
+
+        function buildForecastRequestUrl(dsId, pref) {
+            const basis = resolveForecastBasisWindow(dsId, pref);
+            const params = new URLSearchParams();
+            params.set('horizon_days', String(pref.horizonDays || 30));
+            if (basis && basis.from < basis.to) {
+                params.set('fit_from', String(Math.floor(basis.from)));
+                params.set('fit_to', String(Math.floor(basis.to)));
+            }
+            const ds = (currentDatastores || []).find(d => d.id === dsId);
+            if (ds) {
+                if (ds.source_type !== 'pbs' && ds.autoscaling && ds.autoscaling.enabled) {
+                    params.set('autoscale_enabled', '1');
+                    params.set('autoscale_up_only', ds.autoscaling.scale_up_only ? '1' : '0');
+                    if (ds.autoscaling.lower_threshold != null) {
+                        params.set('autoscale_lower', String(ds.autoscaling.lower_threshold));
+                    }
+                    if (ds.autoscaling.upper_threshold != null) {
+                        params.set('autoscale_upper', String(ds.autoscaling.upper_threshold));
+                    }
+                    if (ds.size_gb) {
+                        params.set('size_gb', String(ds.size_gb));
+                    }
+                } else if (ds.metrics) {
+                    const totalB = (Number(ds.metrics.used_bytes) || 0) + (Number(ds.metrics.available_bytes) || 0);
+                    if (totalB > 0) params.set('total_bytes', String(totalB));
+                }
+            }
+            const qs = params.toString();
+            return {
+                key: `${dsId}:${qs}`,
+                url: `/api/datastores/${encodeURIComponent(dsId)}/storage-history/forecast?${qs}`,
+            };
+        }
+
+        async function loadUsageForecast(dsId, { silent = false } = {}) {
+            const pref = forecastPrefFor(dsId);
+            if (!pref.enabled) return;
+            const { key, url } = buildForecastRequestUrl(dsId, pref);
+            if (loadingUsageForecast.has(key)) return;
+            loadingUsageForecast.add(key);
+            if (!silent) renderDatastoreGrid();
+            try {
+                const data = await fetchJson(url);
+                usageForecastCache.set(dsId, { key, data });
+            } catch (error) {
+                if (!silent) {
+                    usageForecastCache.set(dsId, { key, data: { error: error.message } });
+                }
+            } finally {
+                loadingUsageForecast.delete(key);
+                renderDatastoreGrid();
+            }
+        }
+
+        function toggleUsageForecast(dsId) {
+            const pref = forecastPrefFor(dsId);
+            pref.enabled = !pref.enabled;
+            if (!pref.enabled) {
+                pref.dragMode = 'zoom';
+            }
+            saveForecastPrefsToStorage();
+            renderDatastoreGrid();
+            if (pref.enabled) {
+                loadUsageForecast(dsId);
+            }
+        }
+
+        function setForecastBasisMode(dsId, mode) {
+            const pref = forecastPrefFor(dsId);
+            if (mode === 'custom' && (!pref.fitFrom || !pref.fitTo)) {
+                const resolved = resolveForecastBasisWindow(dsId, pref);
+                if (resolved) {
+                    pref.fitFrom = resolved.from;
+                    pref.fitTo = resolved.to;
+                }
+            }
+            pref.basisMode = mode;
+            saveForecastPrefsToStorage();
+            loadUsageForecast(dsId);
+        }
+
+        function setForecastHorizon(dsId, daysRaw) {
+            const days = parseInt(daysRaw, 10);
+            if (!FORECAST_HORIZON_OPTIONS.includes(days)) return;
+            const pref = forecastPrefFor(dsId);
+            pref.horizonDays = days;
+            saveForecastPrefsToStorage();
+            loadUsageForecast(dsId);
+        }
+
+        function setForecastDragMode(dsId, mode) {
+            const pref = forecastPrefFor(dsId);
+            pref.dragMode = mode === 'basis' ? 'basis' : 'zoom';
+            saveForecastPrefsToStorage();
+            renderDatastoreGrid();
+        }
+
+        function tsToDateInput(ts) {
+            if (!ts) return '';
+            const d = new Date(ts * 1000);
+            const yyyy = d.getFullYear();
+            const mm = String(d.getMonth() + 1).padStart(2, '0');
+            const dd = String(d.getDate()).padStart(2, '0');
+            return `${yyyy}-${mm}-${dd}`;
+        }
+
+        function onForecastDateChange(dsId, which, dateStr) {
+            if (!dateStr) return;
+            const parts = dateStr.split('-').map(Number);
+            if (parts.length !== 3 || parts.some(Number.isNaN)) return;
+            const pref = forecastPrefFor(dsId);
+            const existing = resolveForecastBasisWindow(dsId, pref) || { from: null, to: null };
+            let fromTs = pref.basisMode === 'custom' && pref.fitFrom ? pref.fitFrom : existing.from;
+            let toTs = pref.basisMode === 'custom' && pref.fitTo ? pref.fitTo : existing.to;
+            if (which === 'from') {
+                fromTs = Math.floor(new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0).getTime() / 1000);
+            } else {
+                toTs = Math.floor(new Date(parts[0], parts[1] - 1, parts[2], 23, 59, 59).getTime() / 1000);
+            }
+            if (!fromTs || !toTs || fromTs >= toTs) return;
+            pref.basisMode = 'custom';
+            pref.fitFrom = fromTs;
+            pref.fitTo = toTs;
+            saveForecastPrefsToStorage();
+            loadUsageForecast(dsId);
+        }
+
+        function formatForecastShortDate(ts) {
+            if (!ts) return '—';
+            return new Date(ts * 1000).toLocaleDateString('de-DE', {
+                day: '2-digit', month: '2-digit', year: 'numeric',
+            });
+        }
+
+        function formatEtaDays(days) {
+            if (days === null || days === undefined) return '—';
+            if (days <= 0) return 'now';
+            if (days < 1) return '< 1d';
+            if (days < 90) return `~${Math.round(days)}d`;
+            const months = days / 30;
+            if (months < 18) return `~${months.toFixed(1)} mo`;
+            return `~${(days / 365).toFixed(1)} yr`;
+        }
+
+        loadForecastPrefsFromStorage();
+
         async function loadUsageHistory(dsId, range, { silent = false } = {}) {
             const zoom = usageHistoryZoom.get(dsId) || null;
             const key = zoom ? `${dsId}:zoom:${zoom.from}-${zoom.to}` : `${dsId}:${range}`;
@@ -1671,6 +2115,10 @@
             } finally {
                 loadingUsageHistory.delete(key);
                 renderDatastoreGrid();
+                const pref = forecastPrefFor(dsId);
+                if (pref.enabled) {
+                    loadUsageForecast(dsId, { silent });
+                }
             }
         }
 
@@ -1740,7 +2188,10 @@
             if (hidden.has(series)) hidden.delete(series); else hidden.add(series);
             const willBeHidden = hidden.has(series);
             wrap.querySelectorAll(`.chart-series-${series}`).forEach(n => {
-                n.style.display = willBeHidden ? 'none' : '';
+                const anyHidden = [...n.classList].some(
+                    cls => cls.startsWith('chart-series-') && hidden.has(cls.slice('chart-series-'.length))
+                );
+                n.style.display = anyHidden ? 'none' : '';
             });
             el.classList.toggle('off', willBeHidden);
         }
@@ -1756,6 +2207,8 @@
             const resetBtn = zoom
                 ? `<button type="button" class="header-select chart-zoom-reset-btn" onclick="resetUsageHistoryZoom(${dsIdAttr})" title="Clear zoom and return to the selected range">Reset zoom</button>`
                 : '';
+            const pref = forecastPrefFor(dsId);
+            const forecastBtn = `<button type="button" class="header-select forecast-toggle-btn${pref.enabled ? ' active' : ''}" onclick="toggleUsageForecast(${dsIdAttr})" title="Toggle optional storage growth forecast over a selectable basis range">Forecast${pref.enabled ? ' ✓' : ''}</button>`;
             const isPbs = typeof dsId === 'string' && dsId.startsWith('pbs:');
             const backfillBtn = (isPbs && !_sourcesReadOnly)
                 ? `<button type="button" class="header-select" onclick="triggerStorageBackfill(${dsIdAttr})" title="Re-import the datastore's RRD history from PBS on the next monitor cycle">Reimport history</button>`
@@ -1767,6 +2220,7 @@
                         <select class="header-select" onchange="switchUsageHistoryRange(${dsIdAttr}, this.value)">
                             ${rangeOptions}
                         </select>
+                        ${forecastBtn}
                         ${resetBtn}
                         ${backfillBtn}
                     </div>
@@ -1785,6 +2239,163 @@
             return `<div class="section">${header}${body}</div>`;
         }
 
+        function renderForecastControls(dsId, forecast) {
+            const pref = forecastPrefFor(dsId);
+            if (!pref.enabled) return '';
+            const dsIdAttr = escHtml(JSON.stringify(dsId));
+            const resolved = (forecast && forecast.status === 'ok' && forecast.basis)
+                ? { from: forecast.basis.from_ts, to: forecast.basis.to_ts }
+                : resolveForecastBasisWindow(dsId, pref);
+            const fromDate = resolved ? tsToDateInput(resolved.from) : '';
+            const toDate = resolved ? tsToDateInput(resolved.to) : '';
+
+            const basisOpts = FORECAST_BASIS_OPTIONS.map(o =>
+                `<option value="${o.value}" ${o.value === pref.basisMode ? 'selected' : ''}>${escHtml(o.label)}</option>`
+            ).join('');
+            const horizonOpts = FORECAST_HORIZON_OPTIONS.map(d =>
+                `<option value="${d}" ${d === pref.horizonDays ? 'selected' : ''}>${d === 365 ? '1 year' : `${d} days`}</option>`
+            ).join('');
+
+            return `
+                <div class="forecast-controls">
+                    <span class="forecast-control-group">
+                        <span>Basis:</span>
+                        <select class="header-select" onchange="setForecastBasisMode(${dsIdAttr}, this.value)">
+                            ${basisOpts}
+                        </select>
+                        <input type="date" class="forecast-date-input" value="${escHtml(fromDate)}" aria-label="Forecast basis start date" onchange="onForecastDateChange(${dsIdAttr}, 'from', this.value)">
+                        <span>–</span>
+                        <input type="date" class="forecast-date-input" value="${escHtml(toDate)}" aria-label="Forecast basis end date" onchange="onForecastDateChange(${dsIdAttr}, 'to', this.value)">
+                    </span>
+                    <span class="forecast-control-group">
+                        <span>Drag:</span>
+                        <span class="forecast-drag-switch">
+                            <button type="button" class="${pref.dragMode !== 'basis' ? 'active' : ''}" onclick="setForecastDragMode(${dsIdAttr}, 'zoom')" title="Drag across the chart to zoom">Zoom</button>
+                            <button type="button" class="${pref.dragMode === 'basis' ? 'active' : ''}" onclick="setForecastDragMode(${dsIdAttr}, 'basis')" title="Drag across the chart to pick the forecast basis range">Select basis</button>
+                        </span>
+                    </span>
+                    <span class="forecast-control-group">
+                        <span>Horizon:</span>
+                        <select class="header-select" onchange="setForecastHorizon(${dsIdAttr}, this.value)">
+                            ${horizonOpts}
+                        </select>
+                    </span>
+                    <span class="tooltip-icon">i<span class="tooltip-text">Linear projection based on used bytes inside the selected basis window. Pick a clean date range (or drag in "Select basis" mode) to skip unusual spikes or initial fills.</span></span>
+                </div>`;
+        }
+
+        function renderForecastSummary(forecast, dsId) {
+            const pref = forecastPrefFor(dsId);
+            if (!pref.enabled) return '';
+            const { key } = buildForecastRequestUrl(dsId, pref);
+            if (loadingUsageForecast.has(key) && (!forecast || forecast.status !== 'ok')) {
+                return `<div class="soft-note" style="margin-top:0.5rem;">Calculating forecast…</div>`;
+            }
+            if (!forecast) return '';
+            if (forecast.error) {
+                return `<div class="browser-error" style="margin-top:0.5rem;">Forecast failed: ${escHtml(forecast.error)}</div>`;
+            }
+            if (forecast.status !== 'ok') {
+                return `<div class="soft-note" style="margin-top:0.5rem;">${escHtml(forecast.message || 'Not enough history data for a forecast.')}</div>`;
+            }
+
+            const reg = forecast.regression || {};
+            const end = forecast.projected_end || {};
+            const sim = forecast.autoscaling_simulation || null;
+            const ms = forecast.milestones || {};
+            const basis = forecast.basis || {};
+
+            let rateHeadline;
+            let rateColor = 'var(--text)';
+            if (reg.trend === 'flat') {
+                rateHeadline = 'Stable (~0 GB/day)';
+                rateColor = 'var(--green)';
+            } else {
+                const sign = reg.slope_gb_per_day >= 0 ? '+' : '−';
+                rateHeadline = `${sign}${formatGb(Math.abs(reg.slope_gb_per_day))} / day`;
+                rateColor = reg.slope_gb_per_day > 0 ? 'var(--cyan)' : 'var(--green)';
+            }
+            const monthSign = reg.slope_gb_per_month >= 0 ? '+' : '−';
+            const r2Text = reg.r_squared !== null && reg.r_squared !== undefined
+                ? `R² ${reg.r_squared.toFixed(2)}`
+                : 'R² —';
+            const rateSub = `${monthSign}${formatGb(Math.abs(reg.slope_gb_per_month))} / mo · ${r2Text} · ${basis.span_days}d (${basis.bucket_point_count} pts)`;
+
+            const horizonLabel = forecast.horizon_days === 365 ? '1 year' : `${forecast.horizon_days}d`;
+            const endValue = `${formatBytesSI(end.used_bytes)} (${Number(end.used_percent || 0).toFixed(1)}%)`;
+            let endSub = `Capacity: ${formatBytesSI(end.total_bytes)}`;
+            if (sim && sim.enabled) {
+                const stepCount = (sim.events || []).length;
+                const stepDelta = stepCount ? ` (${stepCount} step${stepCount === 1 ? '' : 's'})` : ' (no rescale)';
+                endSub = `Provisioned: ${formatGb(sim.start_size_gb)} → ${formatGb(sim.end_size_gb)}${stepDelta}`;
+            }
+
+            let autoscaleCard = '';
+            if (sim && sim.enabled) {
+                const ev = sim.next_event;
+                let asVal = 'None projected';
+                let asSub = reg.trend === 'flat' ? 'Usage is stable' : 'No threshold hit within 5 years';
+                if (ev) {
+                    const arrow = ev.direction === 'up' ? '▲ Scale up' : '▼ Scale down';
+                    asVal = `${arrow} ${formatEtaDays(ev.days_from_now)}`;
+                    asSub = `${formatForecastShortDate(ev.ts)} · ${formatGb(ev.from_gb)} → ${formatGb(ev.to_gb)} (${ev.post_percent}% after)`;
+                }
+                autoscaleCard = `
+                    <div class="forecast-summary-card">
+                        <div class="forecast-summary-label">Next Autoscaling Step</div>
+                        <div class="forecast-summary-value">${escHtml(asVal)}</div>
+                        <div class="forecast-summary-sub">${escHtml(asSub)}</div>
+                    </div>`;
+            }
+
+            const fmtMilestone = (label, m) => {
+                if (!m) return null;
+                if (m.status === 'reached') return `${label} (${m.threshold_percent}%): reached`;
+                if (m.status === 'projected') return `${label} (${m.threshold_percent}%): ${formatEtaDays(m.eta_days)} (${formatForecastShortDate(m.eta_ts)})`;
+                if (m.status === 'beyond_cap') return `${label} (${m.threshold_percent}%): > 5 yr`;
+                return null;
+            };
+            const etaLines = [
+                fmtMilestone('Warn', ms.warn),
+                fmtMilestone('Crit', ms.crit),
+                fmtMilestone('Full', ms.full),
+            ].filter(Boolean);
+            const etaCard = `
+                <div class="forecast-summary-card">
+                    <div class="forecast-summary-label">Current-Capacity ETAs</div>
+                    <div class="forecast-summary-sub" style="margin-top:0;color:var(--text);">
+                        ${etaLines.length ? etaLines.map(l => `<div>${escHtml(l)}</div>`).join('') : '<div style="color:var(--text-dim);">No thresholds approached</div>'}
+                    </div>
+                </div>`;
+
+            const warnLabels = {
+                short_basis_window: 'Basis window is shorter than 7 days — forecast may be noisy.',
+                few_samples: 'Few aggregated data points in the selected basis window.',
+                low_r_squared: 'Low linear fit (R² < 0.5) — consider selecting a cleaner basis window without spikes or drops.',
+            };
+            const warnMsgs = (forecast.warnings || []).map(w => warnLabels[w]).filter(Boolean);
+            const warnHtml = warnMsgs.length
+                ? `<div class="forecast-warn-bar">⚠ ${escHtml(warnMsgs.join(' '))}</div>`
+                : '';
+
+            return `
+                <div class="forecast-summary-grid">
+                    <div class="forecast-summary-card">
+                        <div class="forecast-summary-label">Growth Rate</div>
+                        <div class="forecast-summary-value" style="color:${rateColor}">${escHtml(rateHeadline)}</div>
+                        <div class="forecast-summary-sub">${escHtml(rateSub)}</div>
+                    </div>
+                    <div class="forecast-summary-card">
+                        <div class="forecast-summary-label">Projected in ${escHtml(horizonLabel)}</div>
+                        <div class="forecast-summary-value">${escHtml(endValue)}</div>
+                        <div class="forecast-summary-sub">${escHtml(endSub)}</div>
+                    </div>
+                    ${autoscaleCard}
+                    ${etaCard}
+                </div>
+                ${warnHtml}`;
+        }
+
         function renderUsageHistoryBody(data, dsId) {
             const points = (data && data.points) || [];
             const zoom = usageHistoryZoom.get(dsId) || null;
@@ -1795,6 +2406,9 @@
                     : `<div class="soft-note">No usage history yet — the alerting daemon has not recorded any samples for this range. History grows from the first daemon run onward.</div>`;
                 return emptyHint;
             }
+            const pref = forecastPrefFor(dsId);
+            const cachedFc = usageForecastCache.get(dsId);
+            const forecast = (pref.enabled && cachedFc) ? cachedFc.data : null;
             const thresholds = data.thresholds || {};
             const warn = typeof thresholds.storage_warn_percent === 'number' ? thresholds.storage_warn_percent : null;
             const crit = typeof thresholds.storage_crit_percent === 'number' ? thresholds.storage_crit_percent : null;
@@ -1814,7 +2428,8 @@
                 zoomText ? `<span class="chart-meta-zoom">${escHtml(zoomText)}<button type="button" class="chart-zoom-reset-inline" onclick="resetUsageHistoryZoom(${dsIdAttr})" title="Reset zoom">×</button></span>` : null,
                 `<span class="tooltip-icon">i<span class="tooltip-text">${escHtml(sampleCountText)} · ${escHtml(tiersText)}</span></span>`,
             ].filter(Boolean).join('');
-            const legend = renderUsageHistoryLegend(warn, crit, dsId);
+            const controlsHtml = renderForecastControls(dsId, forecast);
+            const legend = renderUsageHistoryLegend(warn, crit, dsId, Boolean(pref.enabled && forecast && forecast.status === 'ok'));
             const bf = data.backfill_status;
             let backfillNote = '';
             if (bf && (bf.status === 'unavailable' || bf.status === 'error')) {
@@ -1822,14 +2437,16 @@
                 backfillNote = `<div class="soft-note">${escHtml(label)}: ${escHtml(bf.reason || 'see monitor log')}</div>`;
             }
             return `
+                ${controlsHtml}
                 <div class="chart-meta">${metaParts}</div>
                 ${legend}
-                ${renderUsageHistoryChart(points, warn, crit, dsId)}
+                ${renderUsageHistoryChart(points, warn, crit, dsId, pref.enabled ? forecast : null)}
+                ${renderForecastSummary(forecast, dsId)}
                 ${backfillNote}
             `;
         }
 
-        function renderUsageHistoryLegend(warnPct, critPct, dsId) {
+        function renderUsageHistoryLegend(warnPct, critPct, dsId, hasForecast = false) {
             const hidden = usageHistoryHiddenSeries.get(dsId) || new Set(USAGE_HISTORY_DEFAULT_HIDDEN_SERIES);
             const mk = (series, swatch, label) =>
                 `<span class="chart-legend-item${hidden.has(series) ? ' off' : ''}" data-series="${series}" title="Click to show/hide" onclick="toggleChartSeries(this, '${series}')">${swatch}${label}</span>`;
@@ -1840,6 +2457,9 @@
                 mk('total-bytes', `<span class="chart-legend-swatch dashed" style="color:var(--text-dim);"></span>`, 'Total (bytes)'),
                 mk('backfill', `<span class="chart-legend-swatch dashed" style="color:var(--cyan);"></span>`, 'Backfill (PBS RRD)'),
             ];
+            if (hasForecast) {
+                items.push(mk('forecast', `<span class="chart-legend-swatch dashed" style="color:var(--purple);"></span>`, 'Forecast'));
+            }
             if (typeof warnPct === 'number' && warnPct > 0) {
                 items.push(mk('warn', `<span class="chart-legend-swatch dashed" style="color:var(--yellow);"></span>`, `Warn ${warnPct}%`));
             }
@@ -1850,7 +2470,7 @@
             return `<div class="chart-legend">${items.join('')}${hint}</div>`;
         }
 
-        function renderUsageHistoryChart(points, warnPct, critPct, dsId) {
+        function renderUsageHistoryChart(points, warnPct, critPct, dsId, forecast = null) {
             // Logical SVG coordinate space; the <svg> stretches to the parent width.
             const vbW = 1000;
             const vbH = 220;
@@ -1858,9 +2478,14 @@
             const plotW = vbW - padL - padR;
             const plotH = vbH - padT - padB;
 
+            const activeForecast = (forecast && forecast.status === 'ok' && Array.isArray(forecast.series) && forecast.series.length)
+                ? forecast
+                : null;
+
             const times = points.map(p => p.ts);
             const tMin = times[0];
-            const tMax = times[times.length - 1];
+            const histTMax = times[times.length - 1];
+            const tMax = activeForecast ? Math.max(histTMax, activeForecast.horizon_end_ts) : histTMax;
             const tSpan = Math.max(1, tMax - tMin);
             const percents = points.map(p => p.used_percent).filter(v => typeof v === 'number');
             // Give the chart some headroom; always include the warn/crit thresholds in the Y range.
@@ -1870,7 +2495,17 @@
 
             const totalBytesFor = p => (Number(p.used_bytes) || 0) + (Number(p.available_bytes) || 0);
             const totalMaxRaw = points.reduce((m, p) => Math.max(m, totalBytesFor(p)), 0);
-            const bytesMax = totalMaxRaw > 0 ? totalMaxRaw * 1.05 : 1;
+            let maxBytesObserved = totalMaxRaw;
+            if (activeForecast) {
+                const fcMax = activeForecast.series.reduce(
+                    (m, p) => Math.max(m, Number(p.total_bytes) || 0, Number(p.used_bytes) || 0),
+                    0
+                );
+                // Allow headroom for stepped future capacity without crushing historical curves.
+                const cappedFcMax = totalMaxRaw > 0 ? Math.min(fcMax, totalMaxRaw * 2.5) : fcMax;
+                maxBytesObserved = Math.max(maxBytesObserved, cappedFcMax);
+            }
+            const bytesMax = maxBytesObserved > 0 ? maxBytesObserved * 1.05 : 1;
             const { scale: bytesScale, label: bytesUnit } = pickBytesScale(bytesMax);
 
             const xFor = ts => padL + ((ts - tMin) / tSpan) * plotW;
@@ -1950,11 +2585,73 @@
                 return `<circle class="chart-series-points" cx="${cx}" cy="${cy}" r="2.5" fill="var(--cyan)"${dotHide}/>`;
             }).join('');
 
+            const clipId = `chart-clip-${String(dsId).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+            let forecastBgHtml = '';
+            let forecastFgHtml = '';
+            if (activeForecast) {
+                const fcHide = hideStyle('forecast');
+                const clampX = x => Math.max(padL, Math.min(padL + plotW, x));
+                const bFromX = clampX(xFor(activeForecast.basis.from_ts));
+                const bToX = clampX(xFor(activeForecast.basis.to_ts));
+                if (bToX > bFromX) {
+                    forecastBgHtml += `<rect class="chart-series-forecast" x="${bFromX.toFixed(2)}" y="${padT}" width="${(bToX - bFromX).toFixed(2)}" height="${plotH}" fill="rgba(168,85,247,0.10)"${fcHide}/>`;
+                    forecastBgHtml += `<line class="chart-series-forecast" x1="${bFromX.toFixed(2)}" y1="${padT}" x2="${bFromX.toFixed(2)}" y2="${padT + plotH}" stroke="rgba(168,85,247,0.45)" stroke-width="1" stroke-dasharray="3 3"${fcHide}/>`;
+                    forecastBgHtml += `<line class="chart-series-forecast" x1="${bToX.toFixed(2)}" y1="${padT}" x2="${bToX.toFixed(2)}" y2="${padT + plotH}" stroke="rgba(168,85,247,0.45)" stroke-width="1" stroke-dasharray="3 3"${fcHide}/>`;
+                }
+                const nowX = clampX(xFor(activeForecast.anchor_ts));
+                if (padL + plotW > nowX) {
+                    forecastBgHtml += `<rect class="chart-series-forecast" x="${nowX.toFixed(2)}" y="${padT}" width="${(padL + plotW - nowX).toFixed(2)}" height="${plotH}" fill="rgba(6,182,212,0.035)"${fcHide}/>`;
+                }
+
+                const fitPts = (activeForecast.fit_line || [])
+                    .map(p => `${xFor(p.ts).toFixed(2)},${yForBytes(p.used_bytes).toFixed(2)}`)
+                    .join(' ');
+                const fcUsedPts = activeForecast.series
+                    .map(p => `${xFor(p.ts).toFixed(2)},${yForBytes(p.used_bytes).toFixed(2)}`)
+                    .join(' ');
+                const fcTotalPts = activeForecast.series
+                    .filter(p => p.total_bytes > 0)
+                    .map(p => `${xFor(p.ts).toFixed(2)},${yForBytes(p.total_bytes).toFixed(2)}`)
+                    .join(' ');
+                const fcPctPts = activeForecast.series
+                    .map(p => `${xFor(p.ts).toFixed(2)},${yFor(p.used_percent).toFixed(2)}`)
+                    .join(' ');
+
+                const simEvents = (activeForecast.autoscaling_simulation && activeForecast.autoscaling_simulation.events) || [];
+                const eventMarkers = simEvents.map(ev => {
+                    const ex = xFor(ev.ts).toFixed(2);
+                    const ey = yForBytes(ev.to_gb * 1e9).toFixed(2);
+                    const col = ev.direction === 'up' ? 'var(--green)' : 'var(--yellow)';
+                    return `<line class="chart-series-forecast" x1="${ex}" y1="${padT}" x2="${ex}" y2="${padT + plotH}" stroke="${col}" stroke-width="1" stroke-dasharray="2 3" opacity="0.45"${fcHide}/>`
+                        + `<circle class="chart-series-forecast" cx="${ex}" cy="${ey}" r="3.2" fill="${col}"${fcHide}/>`;
+                }).join('');
+
+                const fcHideFor = (...seriesList) =>
+                    seriesList.some(s => hidden.has(s)) ? ' style="display:none;"' : '';
+                forecastFgHtml = `
+                    <g clip-path="url(#${clipId})">
+                        ${fitPts ? `<polyline class="chart-series-forecast" fill="none" stroke="rgba(192,132,252,0.75)" stroke-width="1.2" stroke-dasharray="2 3" points="${fitPts}"${fcHide}/>` : ''}
+                        ${fcTotalPts ? `<polyline class="chart-series-forecast chart-series-total-bytes" fill="none" stroke="var(--text-dim)" stroke-width="1.3" stroke-dasharray="5 4" opacity="0.75" points="${fcTotalPts}"${fcHideFor('forecast', 'total-bytes')}/>` : ''}
+                        ${fcUsedPts ? `<polyline class="chart-series-forecast chart-series-used-bytes" fill="none" stroke="var(--purple)" stroke-width="1.8" stroke-dasharray="6 4" opacity="0.9" points="${fcUsedPts}"${fcHideFor('forecast', 'used-bytes')}/>` : ''}
+                        ${fcPctPts ? `<polyline class="chart-series-forecast chart-series-percent" fill="none" stroke="var(--cyan)" stroke-width="1.6" stroke-dasharray="6 4" opacity="0.85" points="${fcPctPts}"${fcHideFor('forecast', 'percent')}/>` : ''}
+                        ${eventMarkers}
+                    </g>
+                    <line class="chart-series-forecast" x1="${nowX.toFixed(2)}" y1="${padT}" x2="${nowX.toFixed(2)}" y2="${padT + plotH}" stroke="rgba(255,255,255,0.4)" stroke-width="1" stroke-dasharray="3 3"${fcHide}/>
+                    <text class="chart-series-forecast" x="${(nowX + 4).toFixed(2)}" y="${padT + 10}" fill="var(--text-dim)" font-size="10"${fcHide}>Now</text>
+                `;
+            }
+
             const dsIdAttr = escHtml(JSON.stringify(dsId));
             return `
-            <div class="chart-wrap" data-ds-id='${dsIdAttr}' data-vb-w="${vbW}" data-t-min="${tMin}" data-t-max="${tMax}" data-pad-l="${padL}" data-pad-t="${padT}" data-plot-w="${plotW}" data-plot-h="${plotH}" data-bytes-scale="${bytesScale}" data-bytes-unit="${bytesUnit}">
+            <div class="chart-wrap" data-ds-id='${dsIdAttr}' data-vb-w="${vbW}" data-t-min="${tMin}" data-t-max="${tMax}" data-hist-t-max="${histTMax}" data-pad-l="${padL}" data-pad-t="${padT}" data-plot-w="${plotW}" data-plot-h="${plotH}" data-bytes-scale="${bytesScale}" data-bytes-unit="${bytesUnit}">
                 <svg viewBox="0 0 ${vbW} ${vbH}" preserveAspectRatio="none" width="100%" role="img" aria-label="Storage usage history chart">
+                    <defs>
+                        <clipPath id="${clipId}">
+                            <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}"/>
+                        </clipPath>
+                    </defs>
                     <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="rgba(255,255,255,0.02)" stroke="rgba(255,255,255,0.08)"/>
+                    ${forecastBgHtml}
                     ${gridlines.join('')}
                     ${xTicks.join('')}
                     ${thresholdLines.join('')}
@@ -1965,6 +2662,7 @@
                     <polyline class="chart-series-used-bytes" fill="none" stroke="var(--purple)" stroke-width="1.5" points="${usedBytesPolyline}"${hideStyle('used-bytes')}/>
                     <polyline class="chart-series-percent" fill="none" stroke="var(--cyan)" stroke-width="1.5" points="${percentPolyline}"${hideStyle('percent')}/>
                     ${dots}
+                    ${forecastFgHtml}
                     <line class="chart-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="rgba(255,255,255,0.25)" stroke-width="1" stroke-dasharray="2 3" style="display:none;pointer-events:none;"/>
                     <rect class="chart-zoom-rect" x="0" y="${padT}" width="0" height="${plotH}" fill="rgba(100,200,255,0.12)" stroke="rgba(100,200,255,0.5)" stroke-width="1" style="display:none;pointer-events:none;"/>
                 </svg>
@@ -2047,9 +2745,11 @@
                         if (!light) return full;
                         return {
                             ...full,
+                            size_gb: light.size_gb !== undefined ? light.size_gb : full.size_gb,
                             health: light.health,
                             issues: light.issues,
                             metrics: light.metrics,
+                            autoscaling: light.autoscaling ? { ...full.autoscaling, ...light.autoscaling } : full.autoscaling,
                             gc: light.gc,
                             verification: light.verification,
                             replication: { ...full.replication, ...light.replication },
@@ -2125,7 +2825,7 @@
 
         document.addEventListener('keydown', function(e) {
             if (e.key === 'Escape') {
-                ['settingsModal', 'testModal', 'logModal', 'errorModal', 'statusFeedModal'].forEach(closeModal);
+                ['settingsModal', 'testModal', 'logModal', 'errorModal', 'statusFeedModal', 'autoscalingModal'].forEach(closeModal);
             }
         });
 
@@ -3421,6 +4121,29 @@
             ].join('');
         }
 
+        function renderForecastTooltipContent(point, bytesScale, bytesUnit, hasAutoscale) {
+            const date = formatForecastShortDate(point.ts);
+            const fmt = (b) => (bytesScale && bytesUnit)
+                ? formatBytesInUnit(b, bytesScale, bytesUnit)
+                : formatBytesSI(b);
+            const usedPct = typeof point.used_percent === 'number' ? point.used_percent : null;
+            const total = Number(point.total_bytes) || 0;
+            const freeBytes = Math.max(0, total - (Number(point.used_bytes) || 0));
+            const usedLine = usedPct !== null
+                ? `Used: ~${fmt(point.used_bytes)} (~${usedPct.toFixed(1)}%)`
+                : `Used: ~${fmt(point.used_bytes)}`;
+            const freeLine = total > 0 ? `Free: ~${fmt(freeBytes)}` : '';
+            const totalLine = total > 0
+                ? `${hasAutoscale ? 'Projected total' : 'Total'}: ${fmt(total)}`
+                : '';
+            return [
+                `<div style="font-weight:600;margin-bottom:2px;color:var(--cyan);">Forecast · ${escHtml(date)}</div>`,
+                `<div>${escHtml(usedLine)}</div>`,
+                freeLine ? `<div>${escHtml(freeLine)}</div>` : '',
+                totalLine ? `<div style="color:var(--text-dim);">${escHtml(totalLine)}</div>` : '',
+            ].join('');
+        }
+
         function findNearestChartPoint(points, targetTs) {
             if (!points.length) return null;
             let lo = 0, hi = points.length - 1;
@@ -3450,13 +4173,22 @@
             if (!zoomRect) return;
             let dsId;
             try { dsId = JSON.parse(wrap.dataset.dsId); } catch (_) { return; }
+            const pref = forecastPrefFor(dsId);
+            const dragMode = (pref.enabled && pref.dragMode === 'basis') ? 'basis' : 'zoom';
             chartDragState = {
-                dsId, wrap, zoomRect,
+                dsId, wrap, zoomRect, dragMode,
                 startSvgX: svgX,
                 endSvgX: svgX,
                 startClientX: e.clientX,
                 padL, plotW, vbW,
             };
+            if (dragMode === 'basis') {
+                zoomRect.setAttribute('fill', 'rgba(168,85,247,0.18)');
+                zoomRect.setAttribute('stroke', 'rgba(168,85,247,0.65)');
+            } else {
+                zoomRect.setAttribute('fill', 'rgba(100,200,255,0.12)');
+                zoomRect.setAttribute('stroke', 'rgba(100,200,255,0.5)');
+            }
             zoomRect.setAttribute('x', svgX);
             zoomRect.setAttribute('y', padT);
             zoomRect.setAttribute('width', 0);
@@ -3478,12 +4210,22 @@
             if (pxDist < 5) return;
             const tMin = Number(state.wrap.dataset.tMin);
             const tMax = Number(state.wrap.dataset.tMax);
+            const histTMax = Number(state.wrap.dataset.histTMax) || tMax;
             const tSpan = Math.max(1, tMax - tMin);
             const svgLo = Math.min(state.startSvgX, state.endSvgX);
             const svgHi = Math.max(state.startSvgX, state.endSvgX);
             const fromTs = Math.round(tMin + ((svgLo - state.padL) / state.plotW) * tSpan);
-            const toTs = Math.round(tMin + ((svgHi - state.padL) / state.plotW) * tSpan);
+            const toTs = Math.min(histTMax, Math.round(tMin + ((svgHi - state.padL) / state.plotW) * tSpan));
             if (fromTs >= toTs) return;
+            if (state.dragMode === 'basis') {
+                const pref = forecastPrefFor(state.dsId);
+                pref.basisMode = 'custom';
+                pref.fitFrom = fromTs;
+                pref.fitTo = toTs;
+                saveForecastPrefsToStorage();
+                loadUsageForecast(state.dsId);
+                return;
+            }
             usageHistoryZoom.set(state.dsId, { from: fromTs, to: toTs });
             loadUsageHistory(state.dsId, usageHistoryRangeFor(state.dsId));
         });
@@ -3525,8 +4267,30 @@
             if (svgX < padL || svgX > padL + plotW) { tip.style.display = 'none'; if (crosshair) crosshair.style.display = 'none'; return; }
             const tSpan = Math.max(1, tMax - tMin);
             const targetTs = tMin + ((svgX - padL) / plotW) * tSpan;
-            const point = findNearestChartPoint(points, targetTs);
-            if (!point) { tip.style.display = 'none'; if (crosshair) crosshair.style.display = 'none'; return; }
+            const pref = forecastPrefFor(dsId);
+            const cachedFc = usageForecastCache.get(dsId);
+            const activeFc = (pref.enabled && cachedFc && cachedFc.data && cachedFc.data.status === 'ok' && Array.isArray(cachedFc.data.series) && cachedFc.data.series.length)
+                ? cachedFc.data
+                : null;
+            const bytesScale = Number(wrap.dataset.bytesScale) || null;
+            const bytesUnit = wrap.dataset.bytesUnit || null;
+
+            let point;
+            let tipHtml;
+            if (activeFc && targetTs > activeFc.anchor_ts) {
+                point = findNearestChartPoint(activeFc.series, targetTs);
+                if (!point) { tip.style.display = 'none'; if (crosshair) crosshair.style.display = 'none'; return; }
+                tipHtml = renderForecastTooltipContent(
+                    point,
+                    bytesScale,
+                    bytesUnit,
+                    Boolean(activeFc.autoscaling_simulation && activeFc.autoscaling_simulation.enabled)
+                );
+            } else {
+                point = findNearestChartPoint(points, targetTs);
+                if (!point) { tip.style.display = 'none'; if (crosshair) crosshair.style.display = 'none'; return; }
+                tipHtml = renderChartTooltipContent(point, bytesScale, bytesUnit);
+            }
 
             if (crosshair) {
                 const pointX = (padL + ((point.ts - tMin) / tSpan) * plotW).toFixed(2);
@@ -3535,9 +4299,7 @@
                 crosshair.style.display = 'block';
             }
 
-            const bytesScale = Number(wrap.dataset.bytesScale) || null;
-            const bytesUnit = wrap.dataset.bytesUnit || null;
-            tip.innerHTML = renderChartTooltipContent(point, bytesScale, bytesUnit);
+            tip.innerHTML = tipHtml;
             // Position: measure once in a hidden state, then clamp to the viewport.
             Object.assign(tip.style, { display: 'block', visibility: 'hidden', left: '0px', top: '0px' });
             const tipW = tip.offsetWidth;

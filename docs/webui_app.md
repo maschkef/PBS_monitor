@@ -26,8 +26,10 @@ This file is the main entry point for the Flask-based Web User Interface of the 
 ### Read-Only API Endpoints
 These endpoints fetch data to populate the frontend tables.
 
-- **`/api/datastores`**: The heavy "full load" endpoint. Proxies to `/monitoring/v1/datastores`, fetching details (rescale logs, metric history, GC, replication). Calls `alerting_ui.build_visual_alerting` to map the backend rules into visual `issues` and `health` labels.
-- **`/api/datastores/metrics`**: A lightweight, fast-refresh variant of `/api/datastores`. Skips deep backup inventory fetches and rescale logs, evaluating alerts strictly against the cached `state.json`.
+- **`/api/datastores`**: The heavy "full load" endpoint. Proxies to `/monitoring/v1/datastores`, fetching details (rescale logs, metric history, GC, replication). Calls `alerting_ui.build_visual_alerting` to map the backend rules into visual `issues` and `health` labels, and attaches `autoscaling.projection` (scale-up/scale-down GB triggers and post-step simulation via `alerting.storage_analytics.compute_autoscaling_info`) for cloud datastores.
+- **`/api/datastores/metrics`**: A lightweight, fast-refresh variant of `/api/datastores`. Skips deep backup inventory fetches and rescale logs, evaluating alerts strictly against the cached `state.json`, while keeping `size_gb` and `autoscaling.projection` current.
+- **`/api/datastores/<id>/storage-history`**: Serves locally persisted multi-tier storage history samples (`raw`/`hourly`/`sixhour`/`daily`) from `state.json` for a preset `range` or custom `from`/`to` zoom window.
+- **`/api/datastores/<id>/storage-history/forecast`**: Computes an optional linear storage-usage forecast from `state.json` over a selectable basis window (`fit_from`/`fit_to`) and `horizon_days` via `alerting.storage_analytics.compute_storage_forecast`. Supports future stepped `±100 GB` autoscaling simulation when live autoscaling query parameters are provided.
 - **`/api/datastores/<id>/backups`**: Proxies requests for the Backup Browser view. Groups PBS namespaces and snapshots using `normalizers.normalize_namespace`, including per-snapshot verification state when present. Also fetches rsync, sftp, and zfs-recv protocol data and hides trivial zfs-recv metadata-only payloads.
 - **`/api/health`** & **`/api/platform-stats`**: Proxies to public unauthenticated `remote-backups.com` APIs.
 - **`/api/alerting/config` (GET)**: Returns the current config.json with secrets stripped (using `validators._redact_config`).

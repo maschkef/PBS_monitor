@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import math
 import os
 import secrets
 import sys
@@ -25,6 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from alerting import monitor as alert_monitor
 from alerting import status_feed as _status_feed
+from alerting import storage_analytics as _storage_analytics
 from alerting.sources import (
     PbsAdapter,
     RemoteBackupsAdapter,
@@ -698,7 +700,17 @@ def get_datastores_metrics():
         metrics = detail.get("metrics") or {}
         gc = detail.get("gc") or {}
         verification = detail.get("verification") or {}
+        autoscaling = detail.get("autoscaling") or {}
         replication = detail.get("replication") or {}
+        autoscaling_projection = (
+            _storage_analytics.compute_autoscaling_info(
+                detail.get("size_gb"),
+                metrics.get("used_bytes"),
+                autoscaling,
+            )
+            if src_type != "pbs"
+            else None
+        )
 
         health = "healthy"
         issues = []
@@ -743,6 +755,7 @@ def get_datastores_metrics():
             "id": ds_id,
             "source_type": src_type or "remote_backups",
             "source_id": src_id,
+            "size_gb": detail.get("size_gb", 0),
             "health": health,
             "issues": issues,
             "metrics": {
@@ -757,6 +770,13 @@ def get_datastores_metrics():
                 "total_human": format_bytes(
                     (metrics.get("used_bytes") or 0) + (metrics.get("available_bytes") or 0)
                 ),
+            },
+            "autoscaling": {
+                "enabled": autoscaling.get("enabled", False),
+                "scale_up_only": autoscaling.get("scale_up_only", False),
+                "lower_threshold": autoscaling.get("lower_threshold_percent", 0),
+                "upper_threshold": autoscaling.get("upper_threshold_percent", 0),
+                "projection": autoscaling_projection,
             },
             "gc": {
                 "status": gc.get("status", "unknown"),
@@ -950,6 +970,15 @@ def get_datastores():
                 "scale_up_only": autoscaling.get("scale_up_only", False),
                 "lower_threshold": autoscaling.get("lower_threshold_percent", 0),
                 "upper_threshold": autoscaling.get("upper_threshold_percent", 0),
+                "projection": (
+                    _storage_analytics.compute_autoscaling_info(
+                        detail.get("size_gb"),
+                        metrics.get("used_bytes"),
+                        autoscaling,
+                    )
+                    if src_type != "pbs"
+                    else None
+                ),
             },
             "immutable_backup": {
                 "enabled": immutable.get("enabled", False),
@@ -2551,6 +2580,130 @@ def get_storage_history(datastore_id):
         payload["from"] = window_from
         payload["to"] = window_to
     return jsonify(payload)
+
+
+def _parse_bool_query(raw_val, default=False):
+    if raw_val is None or raw_val == "":
+        return default
+    lowered = str(raw_val).strip().lower()
+    if lowered in ("1", "true", "yes"):
+        return True
+    if lowered in ("0", "false", "no"):
+        return False
+    return None
+
+
+@app.route("/api/datastores/<datastore_id>/storage-history/forecast")
+@require_auth
+def get_storage_history_forecast(datastore_id):
+    """Compute a linear storage-usage forecast over a selectable basis window.
+
+    Reads locally persisted multi-tier storage history from state.json (no
+    upstream API call). Optionally simulates future stepped autoscaling when
+    live autoscaling parameters are supplied by the dashboard.
+    """
+    fit_from_raw = request.args.get("fit_from")
+    fit_to_raw = request.args.get("fit_to")
+    horizon_raw = request.args.get("horizon_days", "30")
+
+    fit_from = None
+    fit_to = None
+    if fit_from_raw is not None or fit_to_raw is not None:
+        if fit_from_raw is None or fit_to_raw is None:
+            return jsonify({"error": "Both 'fit_from' and 'fit_to' are required when either is set."}), 400
+        try:
+            fit_from = int(fit_from_raw)
+            fit_to = int(fit_to_raw)
+        except (TypeError, ValueError):
+            return jsonify({"error": "'fit_from' and 'fit_to' must be integer unix timestamps."}), 400
+        if fit_from <= 0 or fit_to <= 0:
+            return jsonify({"error": "'fit_from' and 'fit_to' must be positive integers."}), 400
+        if fit_from >= fit_to:
+            return jsonify({"error": "'fit_from' must be strictly less than 'fit_to'."}), 400
+
+    try:
+        horizon_days = int(horizon_raw)
+    except (TypeError, ValueError):
+        return jsonify({"error": "'horizon_days' must be an integer."}), 400
+    if not (
+        _storage_analytics.FORECAST_MIN_HORIZON_DAYS
+        <= horizon_days
+        <= _storage_analytics.FORECAST_MAX_HORIZON_DAYS
+    ):
+        return jsonify({
+            "error": (
+                f"'horizon_days' must be between "
+                f"{_storage_analytics.FORECAST_MIN_HORIZON_DAYS} and "
+                f"{_storage_analytics.FORECAST_MAX_HORIZON_DAYS}."
+            )
+        }), 400
+
+    def _parse_opt_float(name, lo=None, hi=None):
+        raw = request.args.get(name)
+        if raw is None or raw == "":
+            return None, None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None, f"'{name}' must be a number."
+        if not math.isfinite(val):
+            return None, f"'{name}' must be a finite number."
+        if lo is not None and val < lo:
+            return None, f"'{name}' must be >= {lo}."
+        if hi is not None and val > hi:
+            return None, f"'{name}' must be <= {hi}."
+        return val, None
+
+    size_gb, err = _parse_opt_float("size_gb", lo=0.0)
+    if err:
+        return jsonify({"error": err}), 400
+    total_bytes, err = _parse_opt_float("total_bytes", lo=0.0)
+    if err:
+        return jsonify({"error": err}), 400
+
+    autoscale_enabled = _parse_bool_query(request.args.get("autoscale_enabled"), default=False)
+    if autoscale_enabled is None:
+        return jsonify({"error": "'autoscale_enabled' must be a boolean."}), 400
+    autoscale_up_only = _parse_bool_query(request.args.get("autoscale_up_only"), default=False)
+    if autoscale_up_only is None:
+        return jsonify({"error": "'autoscale_up_only' must be a boolean."}), 400
+
+    autoscale_lower, err = _parse_opt_float("autoscale_lower", lo=0.0, hi=99.0)
+    if err:
+        return jsonify({"error": err}), 400
+    autoscale_upper, err = _parse_opt_float("autoscale_upper", lo=1.0, hi=100.0)
+    if err:
+        return jsonify({"error": err}), 400
+
+    autoscaling_cfg = None
+    if autoscale_enabled and autoscale_upper is not None:
+        autoscaling_cfg = {
+            "enabled": True,
+            "scale_up_only": autoscale_up_only,
+            "lower_threshold_percent": autoscale_lower or 0.0,
+            "upper_threshold_percent": autoscale_upper,
+        }
+
+    alerting_config = load_visual_alerting_config()
+    alerting_state, state_source = load_visual_alerting_state()
+    ds_state = alerting_state.get("datastores", {}).get(datastore_id) or {}
+    history = ds_state.get("storage_history") or {}
+    thresholds = alerting_config.get("thresholds") or {}
+
+    forecast = _storage_analytics.compute_storage_forecast(
+        history,
+        fit_from=fit_from,
+        fit_to=fit_to,
+        horizon_days=horizon_days,
+        current_total_bytes=total_bytes,
+        current_size_gb=size_gb,
+        autoscaling=autoscaling_cfg,
+        warn_percent=thresholds.get("storage_warn_percent"),
+        crit_percent=thresholds.get("storage_crit_percent"),
+    )
+    forecast["datastore_id"] = datastore_id
+    forecast["state_source"] = state_source
+    return jsonify(forecast)
 
 
 @app.route(
